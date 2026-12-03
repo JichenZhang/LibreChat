@@ -10,7 +10,7 @@ import type {
   RunStep,
 } from '@librechat/agents';
 import type { HelpApprovedExport, HelpSeal } from 'librechat-data-provider';
-import type { Agents } from 'librechat-data-provider';
+import type { Agents, TMessageContentParts } from 'librechat-data-provider';
 import { ASK_USER_QUESTION_TOOL_NAME } from './askUserQuestionTool';
 import { isToolApprovalPayloadValid } from './policy';
 
@@ -34,6 +34,49 @@ export function mapToolApprovalResolutions(
     decisions[resolution.tool_call_id] = toSdkDecision(resolution);
   }
   return decisions;
+}
+
+/** Attach the accepted batch after aggregation, which rebuilds completed tool calls. */
+export function stampApprovalDecisions(
+  content: readonly TMessageContentParts[],
+  action: Agents.PendingAction | undefined,
+  resolutions: readonly Agents.ToolApprovalResolution[] | undefined,
+): void {
+  if (action?.payload.type !== 'tool_approval' || !resolutions?.length) {
+    return;
+  }
+  const decisions = new Map(resolutions.map((item) => [item.tool_call_id, item]));
+  const configs = new Map(action.payload.review_configs.map((item) => [item.tool_call_id, item]));
+  const requests = new Map(action.payload.action_requests.map((item) => [item.tool_call_id, item]));
+  const visit = (parts: readonly TMessageContentParts[]) => {
+    for (const part of parts) {
+      if (part?.type !== 'tool_call' || !part.tool_call) {
+        continue;
+      }
+      const call = part.tool_call as Agents.ToolCall & {
+        subagent_content?: TMessageContentParts[];
+      };
+      if (Array.isArray(call.subagent_content)) {
+        visit(call.subagent_content);
+      }
+      const resolution = decisions.get(call.id ?? '');
+      const request = requests.get(call.id ?? '');
+      if (!resolution || !request || !('name' in call)) {
+        continue;
+      }
+      call.approval = {
+        actionId: action.actionId,
+        allowed_decisions: configs.get(request.tool_call_id)?.allowed_decisions ?? [],
+        description: request.description,
+        decision: resolution.decision,
+        ...(resolution.decision === 'reject' &&
+          resolution.reason !== undefined && {
+            reason: resolution.reason,
+          }),
+      };
+    }
+  };
+  visit(content);
 }
 
 function toSdkDecision(resolution: Agents.ToolApprovalResolution): ToolApprovalDecision {
@@ -290,7 +333,8 @@ export function hasInvalidToolApprovalResolutions(
  * Enforce the policy's per-tool `allowed_decisions`. Returns the `tool_call_id`s
  * whose submitted decision is NOT one the interrupt's `review_configs` permits for
  * that tool — so the resume route can reject a crafted request that, e.g., approves
- * a tool the policy restricted to `reject`/`respond`. A resolution for a tool with
+ * a tool the policy restricted to `reject`/`respond`, or asks to remember an approval
+ * (`scope`) the pause did not offer. A resolution for a tool with
  * no matching review_config (shouldn't happen) is treated as disallowed (fail closed).
  */
 export function findDisallowedDecisions(
@@ -298,11 +342,28 @@ export function findDisallowedDecisions(
   resolutions: readonly Agents.ToolApprovalResolution[],
 ): string[] {
   const allowedByToolCallId = new Map<string, Set<Agents.ToolApprovalDecisionType>>();
+  const allowAlwaysIds = new Set<string>();
   for (const config of payload.review_configs) {
     allowedByToolCallId.set(config.tool_call_id, new Set(config.allowed_decisions));
+    if (config.allow_always === true) {
+      allowAlwaysIds.add(config.tool_call_id);
+    }
   }
   return resolutions
-    .filter((r) => !allowedByToolCallId.get(r.tool_call_id)?.has(r.decision))
+    .filter((r) => {
+      if (!allowedByToolCallId.get(r.tool_call_id)?.has(r.decision)) {
+        return true;
+      }
+      if (r.scope == null || r.scope === 'once') {
+        return false;
+      }
+      // A remembered approval is valid only where the pause itself offered it.
+      return !(
+        r.scope === 'session' &&
+        r.decision === 'approve' &&
+        allowAlwaysIds.has(r.tool_call_id)
+      );
+    })
     .map((r) => r.tool_call_id);
 }
 

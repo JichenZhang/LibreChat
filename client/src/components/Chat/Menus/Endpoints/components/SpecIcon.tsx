@@ -24,7 +24,6 @@ const SpecIcon: React.FC<SpecIconProps> = ({ currentSpec, endpointsConfig, agent
       <URLIcon
         iconURL={imageURL}
         altName={currentSpec.name}
-        containerStyle={{ width: 20, height: 20 }}
         className="icon-md shrink-0 overflow-hidden rounded-full"
         provider={fallbackProvider}
       />

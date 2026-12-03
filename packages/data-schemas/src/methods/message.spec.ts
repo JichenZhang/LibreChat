@@ -1,7 +1,15 @@
 import mongoose from 'mongoose';
 import { v4 as uuidv4 } from 'uuid';
 import { MongoMemoryServer } from 'mongodb-memory-server';
-import { backgroundResultMetadata, Constants, RetentionMode } from 'librechat-data-provider';
+import {
+  backgroundResultMetadata,
+  Constants,
+  RetentionMode,
+  ResourceType,
+  EModelEndpoint,
+  Tools,
+  MCP_APP_MIME_TYPE,
+} from 'librechat-data-provider';
 import type { AppConfig, IMessage } from '..';
 import {
   createMessageMethods,
@@ -11,6 +19,10 @@ import {
   SUBAGENT_TRANSCRIPT_SOURCE_BYTE_LIMIT,
 } from './message';
 import { tenantStorage, runAsSystem } from '~/config/tenantContext';
+import { MAX_MCP_APP_MESSAGE_BSON_BYTES } from './appSnapshots';
+import { createConversationRetention } from './retention';
+import { historyLeaseKey } from '~/utils/lease';
+import { createShareMethods } from './share';
 import { createModels } from '../models';
 import logger from '~/config/winston';
 
@@ -37,9 +49,6 @@ let updateMessage: ReturnType<typeof createMessageMethods>['updateMessage'];
 let updateToolCallResult: ReturnType<typeof createMessageMethods>['updateToolCallResult'];
 let deleteMessages: ReturnType<typeof createMessageMethods>['deleteMessages'];
 let bulkSaveMessages: ReturnType<typeof createMessageMethods>['bulkSaveMessages'];
-let updateMessageText: ReturnType<typeof createMessageMethods>['updateMessageText'];
-let deleteMessagesSince: ReturnType<typeof createMessageMethods>['deleteMessagesSince'];
-let recordMessage: ReturnType<typeof createMessageMethods>['recordMessage'];
 let claimSubagentTaskResult: ReturnType<typeof createMessageMethods>['claimSubagentTaskResult'];
 let recordSubagentTaskControlReceipt: ReturnType<
   typeof createMessageMethods
@@ -88,9 +97,6 @@ beforeAll(async () => {
   updateToolCallResult = methods.updateToolCallResult;
   deleteMessages = methods.deleteMessages;
   bulkSaveMessages = methods.bulkSaveMessages;
-  updateMessageText = methods.updateMessageText;
-  deleteMessagesSince = methods.deleteMessagesSince;
-  recordMessage = methods.recordMessage;
   claimSubagentTaskResult = methods.claimSubagentTaskResult;
   recordSubagentTaskControlReceipt = methods.recordSubagentTaskControlReceipt;
   getSubagentTaskControlReceipt = methods.getSubagentTaskControlReceipt;
@@ -100,14 +106,626 @@ beforeAll(async () => {
   releaseBackgroundToolResultClaims = methods.releaseBackgroundToolResultClaims;
 
   await mongoose.connect(mongoUri);
+  await Message.createIndexes();
 });
 
 afterAll(async () => {
   await mongoose.disconnect();
-  await mongoServer.stop();
+  await mongoServer?.stop();
 });
 
 describe('Message Operations', () => {
+  it('admits only one concurrent artifact edit and returns its revision @scenario:atomic', async () => {
+    const ctx = { userId: 'writer' };
+    const params = { messageId: uuidv4(), conversationId: uuidv4(), text: 'A' };
+    const row = await saveMessage(ctx, params);
+    const edit = { index: 0, revision: 0, version: row?.__v ?? null };
+    const saves = await Promise.all(
+      ['B', 'C'].map((text) =>
+        saveMessage(
+          ctx,
+          { ...params, text, userSubmittedPaths: ['/text'] },
+          { artifactEdit: edit },
+        ),
+      ),
+    );
+    expect(saves.filter(Boolean)).toHaveLength(1);
+    expect(saves).toContain(null);
+    const [stored] = await getMessages(
+      { user: ctx.userId, messageId: params.messageId },
+      CLIENT_MESSAGE_SELECT,
+    );
+    expect(stored.artifactRevisions).toEqual({ 0: 1 });
+    expect(stored.text).toBe(saves.find(Boolean)?.text);
+  });
+
+  it('constructs message methods before the host registers models', () => {
+    const unregistered = new mongoose.Mongoose();
+    expect(unregistered.models.Message).toBeUndefined();
+    expect(() => createMessageMethods(unregistered as unknown as typeof mongoose)).not.toThrow();
+  });
+
+  it.each([Constants.NO_PARENT, 'parent'])(
+    'promotes all direct children to %s and preserves later turns and file grants',
+    async (parentMessageId) => {
+      const scope = { user: 'owner', conversationId: uuidv4() };
+      await mongoose.models.Conversation.create({
+        ...scope,
+        endpoint: EModelEndpoint.agents,
+        file_ids: ['private', 'shared'],
+      });
+      const ancestors =
+        parentMessageId === Constants.NO_PARENT
+          ? []
+          : [
+              (
+                await Message.create({
+                  ...scope,
+                  messageId: parentMessageId,
+                  parentMessageId: Constants.NO_PARENT,
+                })
+              )._id,
+            ];
+      const target = await Message.create({
+        ...scope,
+        messageId: 'selected',
+        parentMessageId,
+        files: [{ file_id: 'private' }, { file_id: 'shared' }],
+      });
+      const [first, alternative, tail] = await Message.create([
+        {
+          ...scope,
+          messageId: 'first',
+          parentMessageId: 'selected',
+          files: [{ file_id: 'shared' }],
+        },
+        { ...scope, messageId: 'alternative', parentMessageId: 'selected' },
+        { ...scope, messageId: 'tail', parentMessageId: 'first' },
+      ]);
+      const Share = mongoose.models.SharedLink;
+      const snapshots = [{ file_id: 'private' }, { file_id: 'shared' }];
+      const specific = await Share.create({
+        ...scope,
+        shareId: uuidv4(),
+        targetMessageId: 'selected',
+        messages: [target._id],
+      });
+      const surviving = await Share.create({
+        ...scope,
+        shareId: uuidv4(),
+        targetMessageId: 'tail',
+        messages: [...ancestors, target._id, first._id, tail._id],
+        fileSnapshots: snapshots,
+      });
+      const files = mongoose.connection.collection('files');
+      const usage = mongoose.connection.collection('transactions');
+      const asset = await files.insertOne({ ...scope, file_id: 'private' });
+      const charge = await usage.insertOne({ ...scope, messageId: 'selected', tokenValue: 42 });
+      const { deleteMessage } = createMessageMethods(mongoose);
+      await deleteMessage({ ...scope, user: 'other', messageId: 'selected' });
+      expect(await Message.exists({ _id: target._id })).toBeTruthy();
+      await deleteMessage({ ...scope, messageId: 'selected' });
+      await deleteMessage({ ...scope, messageId: 'selected' });
+      expect(await mongoose.models.Conversation.findOne(scope).lean()).toMatchObject({
+        file_ids: ['shared'],
+      });
+      expect(await files.findOne({ _id: asset.insertedId })).toMatchObject({ file_id: 'private' });
+      expect(await usage.findOne({ _id: charge.insertedId })).toMatchObject({ tokenValue: 42 });
+      expect(await Message.exists({ _id: target._id })).toBeNull();
+      expect(await Message.findById(first._id)).toMatchObject({
+        parentMessageId,
+        files: [{ file_id: 'shared' }],
+      });
+      expect(await Message.findById(alternative._id)).toMatchObject({ parentMessageId });
+      expect(await Message.findById(tail._id)).toMatchObject({ parentMessageId: 'first' });
+      expect(await Share.exists({ _id: specific._id })).toBeNull();
+      await expect(
+        createShareMethods(mongoose).getSharedMessages(specific.shareId),
+      ).resolves.toBeNull();
+      expect(await Share.findById(surviving._id)).toMatchObject({
+        messages: [...ancestors, first._id, tail._id],
+        fileSnapshots: [{ file_id: 'shared' }],
+      });
+    },
+  );
+
+  it('expires temporary deletion journal entries with the conversation', async () => {
+    const scope = { user: 'owner', conversationId: uuidv4() };
+    const expiredAt = new Date(Date.now() + 86_400_000);
+    await mongoose.models.Conversation.create({
+      ...scope,
+      expiredAt,
+      endpoint: EModelEndpoint.agents,
+    });
+    const messageId = uuidv4();
+    await Message.create({ ...scope, messageId, parentMessageId: Constants.NO_PARENT });
+    await createMessageMethods(mongoose).deleteMessage({ ...scope, messageId });
+    const records = mongoose.connection.collection('messageDeletionJournal');
+    expect(await records.findOne({ expiredAt })).toMatchObject({ done: true });
+    expect(await records.indexes()).toContainEqual(
+      expect.objectContaining({ key: { expiredAt: 1 }, expireAfterSeconds: 0 }),
+    );
+  });
+
+  it('aligns existing deletion records when a permanent conversation becomes temporary', async () => {
+    const scope = { user: 'owner', conversationId: uuidv4() };
+    await mongoose.models.Conversation.create({ ...scope, endpoint: EModelEndpoint.agents });
+    const messageId = uuidv4();
+    await Message.create({ ...scope, messageId, parentMessageId: Constants.NO_PARENT });
+    await createMessageMethods(mongoose).deleteMessage({ ...scope, messageId });
+    const records = mongoose.connection.collection('messageDeletionJournal');
+    expect(await records.findOne(scope)).not.toHaveProperty('expiredAt');
+    const deadline = await createConversationRetention(mongoose).stampForcedRetention(
+      { userId: scope.user, interfaceConfig: { retentionMode: RetentionMode.EPHEMERAL } },
+      scope,
+    );
+    expect(deadline).toBeInstanceOf(Date);
+    expect(await records.findOne(scope)).toMatchObject({ expiredAt: deadline });
+  });
+
+  it('uses the conversation tenant when a system task aligns its journal', async () => {
+    const scope = { user: 'owner', conversationId: uuidv4() };
+    await tenantStorage.run({ tenantId: 'company' }, async () => {
+      await mongoose.models.Conversation.create({ ...scope, endpoint: EModelEndpoint.agents });
+      const messageId = uuidv4();
+      await Message.create({ ...scope, messageId, parentMessageId: Constants.NO_PARENT });
+      await createMessageMethods(mongoose).deleteMessage({ ...scope, messageId });
+    });
+    const deadline = await runAsSystem(() =>
+      createConversationRetention(mongoose).stampForcedRetention(
+        { userId: scope.user, interfaceConfig: { retentionMode: RetentionMode.EPHEMERAL } },
+        scope,
+      ),
+    );
+    expect(deadline).toBeInstanceOf(Date);
+    expect(
+      await mongoose.connection.collection('messageDeletionJournal').findOne(scope),
+    ).toMatchObject({ expiredAt: deadline });
+  });
+
+  it('retries the last permission sweep after a target link has already disappeared', async () => {
+    const scope = { user: 'owner', conversationId: uuidv4() };
+    await mongoose.models.Conversation.create({ ...scope, endpoint: EModelEndpoint.agents });
+    const messageId = uuidv4();
+    const row = await Message.create({ ...scope, messageId, parentMessageId: Constants.NO_PARENT });
+    const share = await mongoose.models.SharedLink.create({
+      ...scope,
+      shareId: uuidv4(),
+      targetMessageId: messageId,
+      messages: [row._id],
+    });
+    const acl = mongoose.models.AclEntry;
+    const grant = { resourceId: share._id, resourceType: ResourceType.SHARED_LINK };
+    const remove = acl.collection.deleteMany.bind(acl.collection);
+    const spy = jest
+      .spyOn(acl.collection, 'deleteMany')
+      .mockImplementationOnce(async (...args) => {
+        const result = await remove(...args);
+        await acl.collection.insertOne({ ...grant, principalType: 'public' });
+        return result;
+      })
+      .mockRejectedValueOnce(new Error('interrupted final sweep'));
+    const { deleteMessage } = createMessageMethods(mongoose);
+    try {
+      await expect(deleteMessage({ ...scope, messageId })).rejects.toThrow(
+        'interrupted final sweep',
+      );
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await mongoose.models.SharedLink.exists({ _id: share._id })).toBeNull();
+    expect(await acl.exists(grant)).toBeTruthy();
+    await deleteMessage({ ...scope, messageId });
+    expect(await acl.exists(grant)).toBeNull();
+  });
+
+  it('refuses new snapshots while an interrupted deletion still owns the history', async () => {
+    const scope = { user: 'owner', conversationId: uuidv4() };
+    await mongoose.models.Conversation.create({
+      ...scope,
+      endpoint: EModelEndpoint.agents,
+      messageDeletionInProgress: 'pending',
+    });
+    const row = await Message.create({ ...scope, messageId: 'earlier' });
+    const shares = createShareMethods(mongoose);
+    await expect(shares.createSharedLink(scope.user, scope.conversationId)).rejects.toMatchObject({
+      code: 'SHARE_REVISION_MISMATCH',
+    });
+    const shareId = uuidv4();
+    await mongoose.models.SharedLink.create({ ...scope, shareId, messages: [row._id] });
+    await expect(shares.updateSharedLink(scope.user, shareId)).rejects.toMatchObject({
+      code: 'SHARE_REVISION_MISMATCH',
+    });
+  });
+
+  it('rejects a stale republish when the removed message was outside the prior snapshot', async () => {
+    const scope = { user: 'owner', conversationId: uuidv4() };
+    await mongoose.models.Conversation.create({ ...scope, endpoint: EModelEndpoint.agents });
+    const first = await Message.create({
+      ...scope,
+      messageId: 'published',
+      parentMessageId: Constants.NO_PARENT,
+    });
+    await Message.create({ ...scope, messageId: 'unpublished', parentMessageId: 'published' });
+    const shareId = uuidv4();
+    await mongoose.models.SharedLink.create({ ...scope, shareId, messages: [first._id] });
+    const methods = createShareMethods(mongoose);
+    const remove = () =>
+      createMessageMethods(mongoose)
+        .deleteMessage({ ...scope, messageId: 'unpublished' })
+        .then(() => {});
+    await expect(
+      methods.updateSharedLink(scope.user, shareId, undefined, undefined, false, undefined, remove),
+    ).rejects.toMatchObject({ code: 'SHARE_REVISION_MISMATCH' });
+    expect(await mongoose.models.SharedLink.findOne({ shareId })).toMatchObject({
+      messages: [first._id],
+    });
+    const busy = () => {
+      throw Object.assign(new Error('sensitive backend details'), {
+        code: 'RESOURCE_PERMISSIONS_BUSY',
+      });
+    };
+    await expect(
+      methods.updateSharedLink(scope.user, shareId, undefined, undefined, false, undefined, busy),
+    ).rejects.toMatchObject({
+      code: 'RESOURCE_PERMISSIONS_BUSY',
+      message: 'Share publication is busy. Please retry.',
+    });
+  });
+
+  it.each([undefined, 4096])(
+    'projects only the legacy checkpoint flag on cursor pages (byte cap %s)',
+    async (maxBytes) => {
+      const scope = { user: 'owner', conversationId: uuidv4() };
+      await Message.create({ ...scope, messageId: 'summary', summary: 'private checkpoint' });
+      const page = await createMessageMethods(mongoose).getMessagesByCursor(scope, {
+        select: CLIENT_MESSAGE_SELECT,
+        maxBytes,
+      });
+      expect(page.messages).toHaveLength(1);
+      expect(page.messages[0]).toHaveProperty('hasCheckpointSummary', true);
+      expect(page.messages[0]).not.toHaveProperty('summary');
+    },
+  );
+
+  it('cannot restore a deleted file from a legacy backfill already in progress', async () => {
+    const user = new mongoose.Types.ObjectId();
+    const scope = { user: String(user), conversationId: uuidv4() };
+    await mongoose.models.Conversation.create({ ...scope, endpoint: EModelEndpoint.agents });
+    const file_id = uuidv4();
+    await mongoose.models.File.collection.insertOne({ user, file_id, source: 'local' });
+    const root = await Message.create({
+      ...scope,
+      messageId: 'root',
+      parentMessageId: Constants.NO_PARENT,
+      files: [{ file_id }],
+    });
+    const child = await Message.create({ ...scope, messageId: 'child', parentMessageId: 'root' });
+    const shareId = uuidv4();
+    await mongoose.models.SharedLink.collection.insertOne({
+      ...scope,
+      shareId,
+      messages: [root._id, child._id],
+    });
+    const shares = createShareMethods(mongoose);
+    const preflight = jest.fn(async () => {
+      await createMessageMethods(mongoose).deleteMessage({ ...scope, messageId: 'root' });
+    });
+    await shares.getSharedMessages(shareId, undefined, { preflight });
+    expect(preflight).toHaveBeenCalledTimes(1);
+    expect(await shares.backfillSharedLinkFiles(shareId, file_id)).toBeNull();
+    expect(await mongoose.models.SharedLink.findOne({ shareId })).toMatchObject({
+      fileSnapshots: [],
+    });
+  });
+
+  it('finishes deletion if a shared link disappears during grant repair', async () => {
+    const scope = { user: 'owner', conversationId: uuidv4() };
+    await mongoose.models.Conversation.create({ ...scope, endpoint: EModelEndpoint.agents });
+    const root = await Message.create({
+      ...scope,
+      messageId: 'root',
+      parentMessageId: Constants.NO_PARENT,
+    });
+    const child = await Message.create({ ...scope, messageId: 'child', parentMessageId: 'root' });
+    const Share = mongoose.models.SharedLink;
+    const link = await Share.create({
+      ...scope,
+      shareId: uuidv4(),
+      targetMessageId: 'child',
+      messages: [root._id, child._id],
+    });
+    const fence = jest
+      .fn(async () => {})
+      .mockResolvedValueOnce(undefined)
+      .mockImplementationOnce(async () => {
+        await Share.deleteOne({ _id: link._id });
+      });
+    await createMessageMethods(mongoose).deleteMessage({ ...scope, messageId: 'root' }, fence);
+    expect(await Message.exists({ _id: root._id })).toBeNull();
+    expect(await Message.findById(child._id)).toMatchObject({
+      parentMessageId: Constants.NO_PARENT,
+    });
+    expect(
+      await mongoose.models.Conversation.exists({
+        ...scope,
+        messageDeletionInProgress: { $exists: true },
+      }),
+    ).toBeNull();
+  });
+
+  it.each([
+    [EModelEndpoint.agents, 'before'],
+    [EModelEndpoint.agents, 'after'],
+    [EModelEndpoint.openAI, 'before'],
+    [EModelEndpoint.openAI, 'after'],
+  ] as const)('reconciles a %s reply saved %s child promotion', async (endpoint, order) => {
+    const scope = { user: 'race-owner', conversationId: uuidv4() };
+    const target = { ...scope, messageId: uuidv4(), parentMessageId: String(Constants.NO_PARENT) };
+    await Message.create(target);
+    const child = {
+      ...scope,
+      endpoint,
+      messageId: uuidv4(),
+      parentMessageId: target.messageId,
+      text: 'reply computed from earlier context',
+    };
+    let signalEntered!: () => void;
+    let continueDelete!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      signalEntered = resolve;
+    });
+    const resume = new Promise<void>((resolve) => {
+      continueDelete = resolve;
+    });
+    let step = 0;
+    const deletion = createMessageMethods(mongoose).deleteMessage(
+      { ...scope, messageId: target.messageId },
+      async () => {
+        if (++step === (order === 'before' ? 1 : 3)) {
+          signalEntered();
+          await resume;
+        }
+      },
+    );
+    await entered;
+    try {
+      await saveMessage({ userId: scope.user }, child);
+    } finally {
+      continueDelete();
+      await deletion;
+    }
+    expect(await Message.findOne({ ...scope, messageId: child.messageId })).toMatchObject({
+      parentMessageId: Constants.NO_PARENT,
+      text: child.text,
+    });
+    expect(await Message.exists({ ...scope, messageId: target.messageId })).toBeNull();
+    await saveMessage({ userId: scope.user }, { ...target, endpoint, text: 'late snapshot' });
+    expect(await Message.exists({ ...scope, messageId: target.messageId })).toBeNull();
+    const entry = await mongoose.connection
+      .collection<{ _id: string }>('messageDeletionJournal')
+      .findOne({ _id: JSON.stringify([null, scope.user, scope.conversationId, target.messageId]) });
+    expect(entry).toEqual({
+      _id: expect.any(String),
+      ...scope,
+      done: true,
+      parent: Constants.NO_PARENT,
+      source: expect.anything(),
+    });
+  });
+
+  it('erases system-scoped account journal entries across tenants and preserves other users', async () => {
+    const owner = uuidv4();
+    const other = uuidv4();
+    const conversationId = uuidv4();
+    const { deleteMessage } = createMessageMethods(mongoose);
+    const journal = mongoose.connection.collection('messageDeletionJournal');
+    for (const [user, tenantId] of [
+      [owner, undefined],
+      [owner, 'tenant-a'],
+      [other, 'tenant-a'],
+    ] as const) {
+      await tenantStorage.run({ tenantId }, async () => {
+        const messageId = uuidv4();
+        await Message.create({
+          user,
+          conversationId,
+          messageId,
+          parentMessageId: Constants.NO_PARENT,
+        });
+        await deleteMessage({ user, conversationId, messageId });
+      });
+    }
+    expect(await journal.countDocuments({ user: owner })).toBe(2);
+    await runAsSystem(() => deleteMessages({ user: owner }));
+    expect(await journal.countDocuments({ user: owner })).toBe(0);
+    expect(await journal.countDocuments({ user: other })).toBe(1);
+  });
+
+  it('keeps a previously hidden branch private when promoting a root changes its depth', async () => {
+    const scope = { user: 'owner', conversationId: uuidv4() };
+    const [root, hidden, published] = await Message.create([
+      { ...scope, messageId: 'root', parentMessageId: Constants.NO_PARENT, text: 'remove' },
+      { ...scope, messageId: 'hidden', parentMessageId: 'root', text: 'unpublished' },
+      { ...scope, messageId: 'published', parentMessageId: Constants.NO_PARENT, text: 'published' },
+    ]);
+    const shareId = uuidv4();
+    await mongoose.models.SharedLink.create({
+      ...scope,
+      shareId,
+      targetMessageId: 'published',
+      messages: [published._id, root._id, hidden._id],
+    });
+    const { getSharedMessages } = createShareMethods(mongoose);
+    const read = async () =>
+      (await getSharedMessages(shareId, undefined, { snapshotFiles: false }))?.messages.map(
+        (row) => row.text,
+      );
+    expect(await read()).toEqual(['published', 'remove']);
+    await createMessageMethods(mongoose).deleteMessage({ ...scope, messageId: 'root' });
+    expect(await read()).toEqual(['published']);
+  });
+
+  it('locks only a compaction checkpoint and the ancestors it summarizes', async () => {
+    const scope = { user: 'owner', conversationId: uuidv4() };
+    const { deleteMessage } = createMessageMethods(mongoose);
+    await Message.create([
+      { ...scope, messageId: 'root', parentMessageId: Constants.NO_PARENT },
+      { ...scope, messageId: 'checkpoint', parentMessageId: 'root', summary: 'Earlier context' },
+      { ...scope, messageId: 'later', parentMessageId: 'checkpoint' },
+      { ...scope, messageId: 'sibling', parentMessageId: 'root' },
+    ]);
+    const visible = await getMessages(scope, CLIENT_MESSAGE_SELECT);
+    const checkpoint = visible.find((row) => row.messageId === 'checkpoint');
+    expect(checkpoint?.hasCheckpointSummary).toBe(true);
+    expect(checkpoint).not.toHaveProperty('summary');
+    for (const messageId of ['root', 'checkpoint']) {
+      await expect(deleteMessage({ ...scope, messageId })).resolves.toBe(
+        'compaction_history_locked',
+      );
+      expect(await Message.exists({ ...scope, messageId })).toBeTruthy();
+    }
+    for (const messageId of ['later', 'sibling']) {
+      await deleteMessage({ ...scope, messageId });
+      expect(await Message.exists({ ...scope, messageId })).toBeNull();
+    }
+  });
+
+  it.each(['checkpoint', 'sibling'])(
+    're-evaluates %s after a persisted compaction prevents recovery',
+    async (requested) => {
+      const scope = { user: 'owner', conversationId: uuidv4() };
+      await mongoose.models.Conversation.create({
+        ...scope,
+        endpoint: EModelEndpoint.agents,
+        messageDeletionInProgress: 'selected',
+      });
+      await Message.create([
+        { ...scope, messageId: 'selected' },
+        { ...scope, messageId: 'sibling' },
+        { ...scope, messageId: 'checkpoint', parentMessageId: 'selected', summary: 'retained' },
+      ]);
+      const result = await createMessageMethods(mongoose).deleteMessage({
+        ...scope,
+        messageId: requested,
+      });
+      expect(result).toBe(requested === 'checkpoint' ? 'compaction_history_locked' : undefined);
+      expect(
+        await mongoose.models.Conversation.findOne(scope)
+          .select('+messageDeletionInProgress')
+          .lean(),
+      ).not.toHaveProperty('messageDeletionInProgress');
+      expect(await Message.countDocuments(scope)).toBe(requested === 'checkpoint' ? 3 : 2);
+    },
+  );
+
+  it.each(['delete-first', 'summary-first'])(
+    'orders compaction publication with deletion (%s)',
+    async (order) => {
+      const scope = { user: 'owner', conversationId: uuidv4() };
+      await mongoose.models.Conversation.create({ ...scope, endpoint: EModelEndpoint.agents });
+      const target = await Message.create({
+        ...scope,
+        messageId: 'selected',
+        parentMessageId: Constants.NO_PARENT,
+      });
+      const row = {
+        conversationId: scope.conversationId,
+        messageId: 'summary',
+        parentMessageId: 'selected',
+        summary: 'previous turn',
+      };
+      const methods = createMessageMethods(mongoose);
+      const remove = () => methods.deleteMessage({ ...scope, messageId: 'selected' });
+      const publish = (messageHistoryRevision?: string) =>
+        methods.saveMessage({ userId: scope.user, messageHistoryRevision }, row);
+      if (order === 'summary-first') {
+        expect(await publish()).toBeTruthy();
+        await expect(remove()).resolves.toBe('compaction_history_locked');
+        expect(await Message.exists({ _id: target._id })).toBeTruthy();
+      } else {
+        await remove();
+        await expect(publish()).resolves.toBeNull();
+        expect(await Message.exists({ ...scope, messageId: 'summary' })).toBeNull();
+        const current = await mongoose.models.Conversation.findOne(scope);
+        row.parentMessageId = Constants.NO_PARENT;
+        expect(await publish(current?.get('messageHistoryRevision'))).toBeTruthy();
+      }
+    },
+  );
+
+  it('deletes after the previous checkpoint writer crashed mid-reservation', async () => {
+    const scope = { user: 'owner', conversationId: uuidv4() };
+    const messageId = uuidv4();
+    await mongoose.models.Conversation.create({ ...scope, endpoint: EModelEndpoint.agents });
+    await Message.create({
+      ...scope,
+      messageId,
+      parentMessageId: Constants.NO_PARENT,
+      checkpointReservation: {
+        token: 'crashed',
+        scope: historyLeaseKey(scope.user, scope.conversationId),
+        until: new Date(0),
+      },
+    });
+    await createMessageMethods(mongoose).deleteMessage({ ...scope, messageId });
+    expect(await Message.exists({ ...scope, messageId })).toBeNull();
+  });
+
+  it('revokes a delayed publication after validation and before its message write', async () => {
+    const scope = { user: 'owner', conversationId: uuidv4() };
+    await mongoose.models.Conversation.create({ ...scope, endpoint: EModelEndpoint.agents });
+    await Message.create({ ...scope, messageId: 'earlier', parentMessageId: Constants.NO_PARENT });
+    const methods = createMessageMethods(mongoose);
+    const write = Message.collection.findOneAndUpdate.bind(Message.collection);
+    const intercepted = jest
+      .spyOn(Message.collection, 'findOneAndUpdate')
+      .mockImplementation(async (...args) => {
+        if (args[0]?.['checkpointReservation.token']) {
+          await methods.deleteMessage({ ...scope, messageId: 'earlier' });
+        }
+        return write(...args);
+      });
+    try {
+      await expect(
+        methods.saveMessage(
+          { userId: scope.user },
+          { ...scope, messageId: 'late', parentMessageId: 'earlier', summary: 'superseded' },
+        ),
+      ).resolves.toBeNull();
+    } finally {
+      intercepted.mockRestore();
+    }
+    expect(await Message.countDocuments(scope)).toBe(0);
+  });
+
+  it.each([EModelEndpoint.assistants, EModelEndpoint.azureAssistants])(
+    'refuses deletion on %s before changing the message tree',
+    async (endpoint) => {
+      const scope = { user: 'owner', conversationId: uuidv4() };
+      await mongoose.models.Conversation.create({ ...scope, endpoint });
+      const row = await Message.create({ ...scope, messageId: 'protected' });
+      await expect(
+        createMessageMethods(mongoose).deleteMessage({ ...scope, messageId: 'protected' }),
+      ).resolves.toBe('assistants_history_locked');
+      expect(await Message.exists({ _id: row._id })).toBeTruthy();
+    },
+  );
+
+  it.each([
+    { agentEventActor: { checkpoint: { checkpointId: 'active' } } },
+    { agentEventActor: { summary: { text: 'durable checkpoint' } } },
+    { agentEventActorSuspension: { status: 'pending' } },
+  ])('refuses to change durable agent history', async (actor) => {
+    const scope = { user: 'owner', conversationId: uuidv4() };
+    await mongoose.connection.collection('conversations').insertOne({ ...scope, ...actor });
+    const row = await Message.create({ ...scope, messageId: 'protected' });
+    await expect(
+      createMessageMethods(mongoose).deleteMessage({ ...scope, messageId: 'protected' }),
+    ).resolves.toBe('agent_history_locked');
+    expect(await Message.exists({ _id: row._id })).toBeTruthy();
+  });
+
   let mockCtx: {
     userId: string;
     isTemporary?: boolean;
@@ -143,7 +761,457 @@ describe('Message Operations', () => {
     };
   });
 
+  describe('stopped compaction response', () => {
+    it.each(['before write', 'after write', 'never'])(
+      'saves a response only with its anchor when deletion occurs %s @scenario:abort-anchor',
+      async (timing) => {
+        const parentMessageId = 'anchor';
+        await saveMessage(mockCtx, { ...mockMessageData, messageId: parentMessageId });
+        const removeAnchor = () => Message.deleteOne({ messageId: parentMessageId }).exec();
+        if (timing === 'before write') await removeAnchor();
+        const write = Message.collection.findOneAndUpdate.bind(Message.collection);
+        const spy = jest
+          .spyOn(Message.collection, 'findOneAndUpdate')
+          .mockImplementationOnce(async (...args) => {
+            const result = await write(...args);
+            if (timing === 'after write') await removeAnchor();
+            return result;
+          });
+        try {
+          const response = await saveMessage(
+            mockCtx,
+            { ...mockMessageData, parentMessageId },
+            { requireParent: true },
+          );
+          expect(Boolean(response)).toBe(timing === 'never');
+          expect(await Message.countDocuments({ messageId: mockMessageData.messageId })).toBe(
+            timing === 'never' ? 1 : 0,
+          );
+        } finally {
+          spy.mockRestore();
+        }
+      },
+    );
+  });
+
+  const appAttachment = (i: number, bytes: number, toolCallId = 'call_bg') => ({
+    type: Tools.ui_resources,
+    file_id: `app-${i}`,
+    toolCallId,
+    [Tools.ui_resources]: [
+      {
+        uri: `ui://app/${i}`,
+        mimeType: MCP_APP_MIME_TYPE,
+        serverName: 'server',
+        serverBinding: 'authenticated-binding',
+        resourceId: `resource-${i}`,
+        toolName: 'show_app',
+        content: [{ type: 'text', text: 'canonical' }],
+        text: 'x'.repeat(bytes),
+      },
+    ],
+  });
+
+  describe('App admission across writers', () => {
+    it('rebudgets aggregate sub-megabyte blocks on content-only saves', async () => {
+      await saveMessage(mockCtx, {
+        ...mockMessageData,
+        attachments: Array.from({ length: 11 }, (_, i) =>
+          appAttachment(i, 1024 * 1024),
+        ) as unknown as IMessage['attachments'],
+      });
+      const content = Array.from({ length: 10 }, () => ({
+        type: 'text',
+        text: 'x'.repeat(700_000),
+      }));
+      await saveMessage(mockCtx, { ...mockMessageData, content, attachments: undefined });
+      const row = await Message.findOne({ messageId: 'msg123' }).lean();
+      expect(row?.content).toEqual(content);
+      expect(mongoose.mongo.BSON.calculateObjectSize(row!)).toBeLessThanOrEqual(
+        MAX_MCP_APP_MESSAGE_BSON_BYTES,
+      );
+    }, 60000);
+
+    it('rebudgets every sub-megabyte settle without a new attachment', async () => {
+      await saveMessage(mockCtx, {
+        ...mockMessageData,
+        content: Array.from({ length: 8 }, (_, i) => ({
+          type: 'tool_call',
+          tool_call: { id: `call-${i}`, output: 'pending' },
+        })),
+        attachments: Array.from({ length: 11 }, (_, i) =>
+          appAttachment(i, 1024 * 1024),
+        ) as unknown as IMessage['attachments'],
+      });
+      for (let i = 0; i < 8; i++) {
+        expect(
+          (
+            await updateToolCallResult({
+              userId: 'user123',
+              messageId: 'msg123',
+              conversationId: mockMessageData.conversationId as string,
+              toolCallId: `call-${i}`,
+              output: 'x'.repeat(900_000),
+            })
+          ).matched,
+        ).toBe(true);
+        const row = await Message.findOne({ messageId: 'msg123' }).lean();
+        expect(mongoose.mongo.BSON.calculateObjectSize(row!)).toBeLessThanOrEqual(
+          MAX_MCP_APP_MESSAGE_BSON_BYTES,
+        );
+        expect(row?.attachments).toHaveLength(11);
+      }
+    }, 60000);
+
+    it('never propagates caller tenantId through a budget callback or provenance save', async () => {
+      await tenantStorage.run({ tenantId: 'real-tenant' }, async () => {
+        const result = await saveMessage(mockCtx, {
+          ...mockMessageData,
+          tenantId: 'evil-tenant',
+          userSubmittedPaths: ['/text'],
+          attachments: [appAttachment(0, 4096)] as unknown as IMessage['attachments'],
+        });
+        expect(result?.tenantId).toBe('real-tenant');
+      });
+      const row = await runAsSystem(() => Message.findOne({ messageId: 'msg123' }).lean());
+      expect(row?.tenantId).toBe('real-tenant');
+      expect(row?.attachments).toHaveLength(1);
+    });
+
+    it('preserves omitted attachments from the retried row, not a stale preliminary read', async () => {
+      await saveMessage(mockCtx, {
+        ...mockMessageData,
+        content: [{ type: 'tool_call', tool_call: { id: 'call_bg', output: 'pending' } }],
+        attachments: [appAttachment(0, 4096)] as unknown as IMessage['attachments'],
+      });
+      const original = Message.findOneAndUpdate.bind(Message);
+      let inject = true;
+      const spy = jest.spyOn(Message, 'findOneAndUpdate').mockImplementation((...args) => {
+        const query = original(...args);
+        const execute = query.exec.bind(query);
+        query.exec = async () => {
+          if (inject && (args[0] as Record<string, unknown>)?.__v != null) {
+            inject = false;
+            await updateToolCallResult({
+              userId: 'user123',
+              messageId: 'msg123',
+              conversationId: mockMessageData.conversationId as string,
+              toolCallId: 'call_bg',
+              attachments: [appAttachment(1, 4096)],
+            });
+          }
+          return execute();
+        };
+        return query;
+      });
+      try {
+        await saveMessage(mockCtx, {
+          ...mockMessageData,
+          text: 'x'.repeat(1024 * 1024 + 1),
+          attachments: undefined,
+        });
+      } finally {
+        spy.mockRestore();
+      }
+      const row = await Message.findOne({ messageId: 'msg123' }).lean();
+      expect(inject).toBe(false);
+      expect(row?.attachments?.map((x) => (x as { file_id: string }).file_id).sort()).toEqual([
+        'app-0',
+        'app-1',
+      ]);
+    });
+
+    it('treats undefined private fields as omissions exactly as MongoDB does', async () => {
+      await saveMessage(mockCtx, mockMessageData);
+      const subagentTranscript = {
+        taskId: 'private',
+        mode: 'append',
+        messagesJson: 'p'.repeat(5 * 1024 * 1024),
+      };
+      await Message.updateOne({ messageId: 'msg123' }, { $set: { subagentTranscript } });
+      await saveMessage(mockCtx, {
+        ...mockMessageData,
+        subagentTranscript: undefined,
+        attachments: Array.from({ length: 9 }, (_, i) =>
+          appAttachment(i, 1024 * 1024),
+        ) as unknown as IMessage['attachments'],
+      });
+      const row = await Message.findOne({ messageId: 'msg123' })
+        .select('+subagentTranscript')
+        .lean();
+      expect(row?.subagentTranscript).toEqual(subagentTranscript);
+      expect(mongoose.mongo.BSON.calculateObjectSize(row!)).toBeLessThanOrEqual(
+        MAX_MCP_APP_MESSAGE_BSON_BYTES,
+      );
+    }, 60000);
+
+    it.each([
+      ['part agent wins', 'mine', 'other', true],
+      ['different part agent wins', 'other', 'mine', false],
+      ['nested agent fallback', undefined, 'other', false],
+      ['legacy wildcard', undefined, undefined, true],
+    ])('sizes only parts actually updated: %s', async (_name, partAgent, callAgent, matches) => {
+      const content = [
+        { type: 'tool_call', agentId: 'mine', tool_call: { id: 'call_bg', output: 'pending' } },
+        {
+          type: 'tool_call',
+          ...(partAgent != null && { agentId: partAgent }),
+          tool_call: { id: 'call_bg', agentId: callAgent, output: 'p'.repeat(850_000) },
+        },
+      ];
+      let configReads = 0;
+      const methods = createMessageMethods(mongoose, {
+        getMCPAppMessageBudget: async () => {
+          configReads++;
+          return 1024 * 1024;
+        },
+      });
+      await methods.saveMessage(mockCtx, {
+        ...mockMessageData,
+        content,
+        attachments: [appAttachment(0, 150_000)] as unknown as IMessage['attachments'],
+      });
+      const result = await methods.updateToolCallResult({
+        userId: 'user123',
+        messageId: 'msg123',
+        conversationId: mockMessageData.conversationId as string,
+        toolCallId: 'call_bg',
+        agentId: 'mine',
+        output: 'x'.repeat(300_000),
+      });
+      expect(result.matched).toBe(true);
+      const row = await Message.findOne({ messageId: 'msg123' }).lean();
+      expect(row?.content?.[1]).toMatchObject({
+        tool_call: { output: matches ? 'x'.repeat(300_000) : 'p'.repeat(850_000) },
+      });
+      const ui = (row?.attachments?.[0] as { ui_resources: Array<{ text?: string }> } | undefined)
+        ?.ui_resources;
+      if (matches) expect(ui?.[0].text).toBeDefined();
+      else expect(ui).toBeUndefined(); // Canonical-only may exceed the App target, never the storage ceiling.
+      expect(configReads).toBeGreaterThan(0);
+    });
+
+    it.each(['edit', 'bulk'] as const)(
+      'applies the same configurable limit through the %s writer',
+      async (writer) => {
+        const methods = createMessageMethods(mongoose, {
+          getMCPAppMessageBudget: async () => 150_000,
+        });
+        const base = {
+          ...mockMessageData,
+          attachments: [appAttachment(0, 100_000)] as unknown as IMessage['attachments'],
+        };
+        await methods.saveMessage(mockCtx, base);
+        const text = 'result'.repeat(15_000);
+        if (writer === 'edit')
+          await methods.updateMessage('user123', { messageId: 'msg123', text });
+        if (writer === 'bulk')
+          await methods.bulkSaveMessages([{ ...mockMessageData, user: 'user123', text }]);
+        const row = await Message.findOne({ messageId: 'msg123' }).lean();
+        expect(row?.text).toBe(text);
+        expect(mongoose.mongo.BSON.calculateObjectSize(row!)).toBeLessThanOrEqual(150_000);
+        expect(
+          (row?.attachments?.[0] as { ui_resources: Array<{ text?: string }> }).ui_resources[0]
+            .text,
+        ).toBeUndefined();
+      },
+    );
+
+    it('preserves bulk import counts and timestamps across ordinary and App-bearing rows', async () => {
+      const methods = createMessageMethods(mongoose, {
+        getMCPAppMessageBudget: async () => 80_000,
+      });
+      const createdAt = new Date('2020-01-01T00:00:00Z');
+      const messages = [
+        { ...mockMessageData, messageId: 'normal', createdAt },
+        {
+          ...mockMessageData,
+          messageId: 'app',
+          createdAt,
+          attachments: [appAttachment(0, 100_000)] as unknown as IMessage['attachments'],
+        },
+      ];
+      const created = await methods.bulkSaveMessages(messages, true);
+      expect(created).toMatchObject({ upsertedCount: 2, modifiedCount: 0 });
+      const modified = await methods.bulkSaveMessages(messages, true);
+      expect(modified).toMatchObject({ upsertedCount: 0, modifiedCount: 2, matchedCount: 2 });
+      const row = await Message.findOne({ messageId: 'app' }).lean();
+      expect(row?.createdAt).toEqual(createdAt);
+      expect(mongoose.mongo.BSON.calculateObjectSize(row!)).toBeLessThanOrEqual(80_000);
+    });
+
+    it('keeps newer-producer fields in the whole BSON estimate without dropping them', async () => {
+      await saveMessage(mockCtx, mockMessageData);
+      await Message.collection.updateOne(
+        { messageId: 'msg123' },
+        { $set: { futurePayload: 'x'.repeat(5 * 1024 * 1024) } },
+      );
+      await saveMessage(mockCtx, {
+        ...mockMessageData,
+        attachments: Array.from({ length: 9 }, (_, i) =>
+          appAttachment(i, 1024 * 1024),
+        ) as unknown as IMessage['attachments'],
+      });
+      const row = await Message.collection.findOne({ messageId: 'msg123' });
+      expect(row?.futurePayload.length).toBe(5 * 1024 * 1024);
+      expect(mongoose.mongo.BSON.calculateObjectSize(row!)).toBeLessThanOrEqual(
+        MAX_MCP_APP_MESSAGE_BSON_BYTES,
+      );
+    }, 60000);
+
+    it('does not resolve App configuration or read a full row on ordinary saves', async () => {
+      const getMCPAppMessageBudget = jest.fn();
+      const methods = createMessageMethods(mongoose, { getMCPAppMessageBudget });
+      const read = jest.spyOn(Message, 'findOne');
+      try {
+        await methods.saveMessage(mockCtx, mockMessageData);
+        await methods.saveMessage(mockCtx, { ...mockMessageData, text: 'updated' });
+        expect(read).not.toHaveBeenCalled();
+        expect(getMCPAppMessageBudget).not.toHaveBeenCalled();
+      } finally {
+        read.mockRestore();
+      }
+    });
+  });
+
   describe('saveMessage', () => {
+    it('bounds aggregate App BSON without changing canonical output, even on a later full save', async () => {
+      const content = [{ type: 'text', text: 'canonical message' }];
+      const attachments = Array.from({ length: 17 }, (_, i) =>
+        appAttachment(i, 1024 * 1024 - 2048),
+      );
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await saveMessage(mockCtx, {
+          ...mockMessageData,
+          content,
+          attachments: attachments as unknown as IMessage['attachments'],
+        });
+        const stored = await Message.findOne({ messageId: 'msg123' }).lean();
+        expect(mongoose.mongo.BSON.calculateObjectSize(stored!)).toBeLessThanOrEqual(
+          MAX_MCP_APP_MESSAGE_BSON_BYTES,
+        );
+        const apps =
+          stored?.attachments?.flatMap(
+            (attachment) =>
+              (
+                attachment as {
+                  [Tools.ui_resources]: Array<{ text?: string; serverBinding?: string }>;
+                }
+              )[Tools.ui_resources],
+          ) ?? [];
+        expect(apps).toHaveLength(17);
+        expect(apps.some((app) => app.text === undefined)).toBe(true);
+        expect(apps.every((app) => app.serverBinding === 'authenticated-binding')).toBe(true);
+        expect(stored?.content).toEqual(content);
+      }
+    }, 60000);
+
+    it('re-budgets retained Apps when a later save omits attachments and grows canonical text', async () => {
+      await saveMessage(mockCtx, {
+        ...mockMessageData,
+        attachments: Array.from({ length: 3 }, (_, i) =>
+          appAttachment(i, 3 * 1024 * 1024),
+        ) as unknown as IMessage['attachments'],
+      });
+      const text = 'model answer '.repeat(420_000);
+      await saveMessage(mockCtx, { ...mockMessageData, text, attachments: undefined });
+      const stored = await Message.findOne({ messageId: 'msg123' }).lean();
+      expect(stored?.text).toBe(text);
+      expect(mongoose.mongo.BSON.calculateObjectSize(stored!)).toBeLessThanOrEqual(
+        MAX_MCP_APP_MESSAGE_BSON_BYTES,
+      );
+      expect(stored?.attachments).toHaveLength(3);
+      expect(
+        stored?.attachments?.some((attachment) =>
+          (attachment as { [Tools.ui_resources]: Array<{ text?: string }> })[
+            Tools.ui_resources
+          ].some((resource) => resource.text === undefined),
+        ),
+      ).toBe(true);
+    }, 60000);
+
+    it('omits only oversized bound Apps, never legacy UI or canonical message text', async () => {
+      const original = appAttachment(1, 4 * 1024 * 1024);
+      const legacy = { uri: 'ui://legacy', mimeType: 'text/html', text: '<p>legacy</p>' };
+      const canonical = 'ordinary output '.repeat(420_000);
+      const attachment = {
+        ...original,
+        [Tools.ui_resources]: [
+          { ...original[Tools.ui_resources][0], content: [{ type: 'text', text: canonical }] },
+          legacy,
+        ],
+      };
+      await saveMessage(mockCtx, {
+        ...mockMessageData,
+        text: canonical,
+        attachments: [
+          attachment,
+          { file_id: 'ordinary-file' },
+        ] as unknown as IMessage['attachments'],
+      });
+      const stored = await Message.findOne({ messageId: 'msg123' }).lean();
+      expect(mongoose.mongo.BSON.calculateObjectSize(stored!)).toBeLessThanOrEqual(
+        MAX_MCP_APP_MESSAGE_BSON_BYTES,
+      );
+      expect(stored?.text).toBe(canonical);
+      expect(stored?.attachments).toEqual([
+        expect.objectContaining({ [Tools.ui_resources]: [legacy] }),
+        { file_id: 'ordinary-file' },
+      ]);
+    }, 60000);
+
+    it('accounts for server-private message fields that the chat projection omits', async () => {
+      await saveMessage(mockCtx, mockMessageData);
+      await Message.updateOne(
+        { messageId: 'msg123' },
+        {
+          $set: {
+            subagentTranscript: {
+              taskId: 'private-task',
+              mode: 'append',
+              messagesJson: 'p'.repeat(4 * 1024 * 1024),
+            },
+          },
+        },
+      );
+      await saveMessage(mockCtx, {
+        ...mockMessageData,
+        attachments: Array.from({ length: 9 }, (_, i) =>
+          appAttachment(i, 1024 * 1024 - 2048),
+        ) as unknown as IMessage['attachments'],
+      });
+      const stored = await Message.findOne({ messageId: 'msg123' })
+        .select('+subagentTranscript')
+        .lean();
+      expect(mongoose.mongo.BSON.calculateObjectSize(stored!)).toBeLessThanOrEqual(
+        MAX_MCP_APP_MESSAGE_BSON_BYTES,
+      );
+      const apps =
+        stored?.attachments?.flatMap(
+          (item) =>
+            (item as { [Tools.ui_resources]: Array<{ text?: string }> })[Tools.ui_resources],
+        ) ?? [];
+      expect(apps).toHaveLength(9);
+      expect(apps.some((item) => item.text === undefined)).toBe(true);
+    }, 60000);
+
+    it('applies the same App budget when merging user-submitted provenance', async () => {
+      const attachments = Array.from({ length: 17 }, (_, i) =>
+        appAttachment(i, 1024 * 1024 - 2048),
+      );
+      await saveMessage(mockCtx, {
+        ...mockMessageData,
+        content: [{ type: 'steer', text: 'user-authored' }],
+        attachments: attachments as unknown as IMessage['attachments'],
+      });
+      const stored = await Message.findOne({ messageId: 'msg123' }).lean();
+      expect(mongoose.mongo.BSON.calculateObjectSize(stored!)).toBeLessThanOrEqual(
+        MAX_MCP_APP_MESSAGE_BSON_BYTES,
+      );
+      expect(stored?.content?.[0]).toMatchObject({ type: 'steer', text: 'user-authored' });
+      expect(stored?.userSubmittedPaths).toContain('/content/0');
+    }, 60000);
+
     it('should save a message for an authenticated user', async () => {
       const result = await saveMessage(mockCtx, mockMessageData);
 
@@ -263,7 +1331,7 @@ describe('Message Operations', () => {
         expect(findOneAndUpdate).toHaveBeenCalledTimes(1);
         expect(findOneAndUpdate).toHaveBeenCalledWith(
           expect.anything(),
-          expect.objectContaining({ $unset: { contextMeta: 1 } }),
+          expect.objectContaining({ $unset: expect.objectContaining({ contextMeta: 1 }) }),
           expect.anything(),
         );
         expect(updateOne).not.toHaveBeenCalled();
@@ -297,7 +1365,7 @@ describe('Message Operations', () => {
         expect(findOneAndUpdate).toHaveBeenCalledTimes(1);
         expect(findOneAndUpdate).toHaveBeenCalledWith(
           expect.anything(),
-          expect.objectContaining({ $unset: { contextMeta: 1 } }),
+          expect.objectContaining({ $unset: expect.objectContaining({ contextMeta: 1 }) }),
           expect.anything(),
         );
       } finally {
@@ -571,31 +1639,9 @@ describe('Message Operations', () => {
     });
   });
 
-  describe('recordMessage', () => {
-    it('stamps native model output without overriding explicit provenance', async () => {
-      const conversationId = uuidv4();
-      const modelOutput = await recordMessage({
-        user: 'user123',
-        messageId: 'record-model-output',
-        conversationId,
-        isCreatedByUser: false,
-      });
-      expect(modelOutput?.isUserSubmitted).toBe(false);
-
-      const explicitlySubmitted = await recordMessage({
-        user: 'user123',
-        messageId: 'record-user-submitted',
-        conversationId,
-        isCreatedByUser: false,
-        isUserSubmitted: true,
-      });
-      expect(explicitlySubmitted?.isUserSubmitted).toBe(true);
-    });
-  });
-
   it('preserves unknown provenance when message savers update legacy assistant rows', async () => {
     const conversationId = uuidv4();
-    const messageIds = ['legacy-save', 'legacy-bulk', 'legacy-record'];
+    const messageIds = ['legacy-save', 'legacy-bulk'];
     await Message.collection.insertMany(
       messageIds.map((messageId) => ({
         user: 'user123',
@@ -621,33 +1667,11 @@ describe('Message Operations', () => {
         text: 'Updated assistant output',
       },
     ]);
-    await recordMessage({
-      user: 'user123',
-      messageId: 'legacy-record',
-      conversationId,
-      isCreatedByUser: false,
-      text: 'Updated assistant output',
-    });
-
     const rows = await Message.find({ messageId: { $in: messageIds } }).lean();
-    expect(rows).toHaveLength(3);
+    expect(rows).toHaveLength(2);
     for (const row of rows) {
       expect(row).not.toHaveProperty('isUserSubmitted');
     }
-  });
-
-  describe('updateMessageText', () => {
-    it('should update message text for the authenticated user', async () => {
-      // First save a message
-      await saveMessage(mockCtx, mockMessageData);
-
-      // Then update it
-      await updateMessageText(mockCtx.userId, { messageId: 'msg123', text: 'Updated text' });
-
-      // Verify the update
-      const updatedMessage = await Message.findOne({ messageId: 'msg123', user: 'user123' });
-      expect(updatedMessage?.text).toBe('Updated text');
-    });
   });
 
   describe('updateMessage', () => {
@@ -813,6 +1837,43 @@ describe('Message Operations', () => {
       expect(result?.langfuseRunId).toBe('run-1');
     });
 
+    it('returns the temporary flag with feedback updates', async () => {
+      await saveMessage({ ...mockCtx, isTemporary: true }, mockMessageData);
+
+      const result = await updateMessage(mockCtx.userId, {
+        messageId: 'msg123',
+        feedback: { rating: 'thumbsDown', tag: undefined },
+      });
+
+      expect(result?.isTemporary).toBe(true);
+    });
+
+    it('reads a legacy deadline-only row as temporary with feedback updates', async () => {
+      const expiredAt = new Date(Date.now() + 60 * 60 * 1000);
+      await Message.collection.insertMany([
+        { ...mockMessageData, user: mockCtx.userId, expiredAt },
+        {
+          ...mockMessageData,
+          messageId: 'msg-permanent',
+          user: mockCtx.userId,
+          isTemporary: false,
+          expiredAt,
+        },
+      ]);
+
+      const legacy = await updateMessage(mockCtx.userId, {
+        messageId: 'msg123',
+        feedback: { rating: 'thumbsDown', tag: undefined },
+      });
+      const permanent = await updateMessage(mockCtx.userId, {
+        messageId: 'msg-permanent',
+        feedback: { rating: 'thumbsDown', tag: undefined },
+      });
+
+      expect(legacy?.isTemporary).toBe(true);
+      expect(permanent?.isTemporary).toBe(false);
+    });
+
     it('should throw an error if message is not found', async () => {
       await expect(
         updateMessage(mockCtx.userId, { messageId: 'nonexistent', text: 'Test' }),
@@ -821,6 +1882,67 @@ describe('Message Operations', () => {
   });
 
   describe('updateToolCallResult', () => {
+    it('preserves a large canonical background result by downgrading existing App HTML', async () => {
+      await saveMessage(mockCtx, {
+        ...mockMessageData,
+        content: [
+          { type: 'tool_call', tool_call: { id: 'call_bg', name: 'show_app', output: 'pending' } },
+        ],
+        attachments: Array.from({ length: 3 }, (_, i) =>
+          appAttachment(i, 3 * 1024 * 1024),
+        ) as unknown as IMessage['attachments'],
+      });
+      const largeOutput = 'result '.repeat(700_000);
+      const patched = await updateToolCallResult({
+        userId: 'user123',
+        messageId: 'msg123',
+        conversationId: mockMessageData.conversationId as string,
+        toolCallId: 'call_bg',
+        output: largeOutput,
+      });
+      expect(patched.matched).toBe(true);
+      const stored = await Message.findOne({ messageId: 'msg123' }).lean();
+      expect(mongoose.mongo.BSON.calculateObjectSize(stored!)).toBeLessThanOrEqual(
+        MAX_MCP_APP_MESSAGE_BSON_BYTES,
+      );
+      expect(stored?.content?.[0]).toMatchObject({ tool_call: { output: largeOutput } });
+      expect(
+        stored?.attachments?.some((attachment) =>
+          (attachment as { [Tools.ui_resources]: Array<{ text?: string }> })[
+            Tools.ui_resources
+          ].some((resource) => resource.text === undefined),
+        ),
+      ).toBe(true);
+    }, 60000);
+
+    it('serializes concurrent App attachment settlements under the shared BSON budget', async () => {
+      await saveMessage(mockCtx, {
+        ...mockMessageData,
+        content: [
+          { type: 'tool_call', tool_call: { id: 'call_bg', name: 'show_app', output: 'pending' } },
+        ],
+      });
+      const patch = (i: number) =>
+        updateToolCallResult({
+          userId: 'user123',
+          messageId: 'msg123',
+          conversationId: mockMessageData.conversationId as string,
+          toolCallId: 'call_bg',
+          output: 'canonical result',
+          attachments: [appAttachment(i, 3 * 1024 * 1024)],
+        });
+      const settled = await Promise.all(Array.from({ length: 5 }, (_, i) => patch(i)));
+      expect(settled.every((item) => item.matched)).toBe(true);
+      const stored = await Message.findOne({ messageId: 'msg123' }).lean();
+      expect(mongoose.mongo.BSON.calculateObjectSize(stored!)).toBeLessThanOrEqual(
+        MAX_MCP_APP_MESSAGE_BSON_BYTES,
+      );
+      expect(stored?.attachments).toHaveLength(5);
+      expect(stored?.content?.[0]).toMatchObject({ tool_call: { output: 'canonical result' } });
+      await patch(0);
+      expect((await Message.findOne({ messageId: 'msg123' }).lean())?.attachments).toHaveLength(5);
+    }, 60000);
+
     const toolCallContent = () => [
       { type: 'text', text: 'intro' },
       {
@@ -2559,58 +3681,52 @@ describe('Message Operations', () => {
     });
   });
 
-  describe('deleteMessagesSince', () => {
-    it('should delete messages only for the authenticated user', async () => {
-      const conversationId = uuidv4();
-
-      // Create multiple messages in the same conversation
-      await saveMessage(mockCtx, {
-        messageId: 'msg1',
-        conversationId,
-        text: 'First message',
-        user: 'user123',
-      });
-
-      await saveMessage(mockCtx, {
-        messageId: 'msg2',
-        conversationId,
-        text: 'Second message',
-        user: 'user123',
-      });
-
-      await waitForTimestampTick();
-
-      await saveMessage(mockCtx, {
-        messageId: 'msg3',
-        conversationId,
-        text: 'Third message',
-        user: 'user123',
-      });
-
-      // Delete messages since message2 (this should only delete messages created AFTER msg2)
-      await deleteMessagesSince(mockCtx.userId, {
-        messageId: 'msg2',
-        conversationId,
-      });
-
-      // Verify msg1 and msg2 remain, msg3 is deleted
-      const remainingMessages = await Message.find({ conversationId, user: 'user123' });
-      expect(remainingMessages).toHaveLength(2);
-      expect(remainingMessages.map((m) => m.messageId)).toContain('msg1');
-      expect(remainingMessages.map((m) => m.messageId)).toContain('msg2');
-      expect(remainingMessages.map((m) => m.messageId)).not.toContain('msg3');
-    });
-
-    it('should return undefined if no message is found', async () => {
-      const result = await deleteMessagesSince(mockCtx.userId, {
-        messageId: 'nonexistent',
-        conversationId: 'convo123',
-      });
-      expect(result).toBeUndefined();
-    });
-  });
-
   describe('CLIENT_MESSAGE_SELECT projection', () => {
+    it('returns what started a turn to the client read and to no other', async () => {
+      const conversationId = uuidv4();
+      const trigger = {
+        event: { type: 'subagent.completion', occurredAt: '2026-11-20T10:00:00.000Z' },
+        subject: { kind: 'schedule', id: 'schedule-1' },
+        origin: {
+          event: { type: 'schedule.occurrence', occurredAt: '2026-11-20T09:00:00.000Z' },
+        },
+      };
+      const row = { conversationId, user: 'user123', isCreatedByUser: true };
+      await saveMessage(mockCtx, {
+        ...row,
+        messageId: 'triggered',
+        text: 'wake',
+        trigger,
+      } as never);
+      await saveMessage(mockCtx, { ...row, messageId: 'typed', text: 'hello' });
+      const wire = (messages: unknown) =>
+        JSON.parse(JSON.stringify(messages)) as Array<Record<string, unknown>>;
+      const filter = { conversationId, user: 'user123' };
+
+      const listed = wire(await getMessages(filter, CLIENT_MESSAGE_SELECT));
+      const paged = wire(
+        (
+          await createMessageMethods(mongoose).getMessagesByCursor(filter, {
+            sortOrder: 1,
+            select: CLIENT_MESSAGE_SELECT,
+          })
+        ).messages,
+      );
+      for (const messages of [listed, paged]) {
+        expect(messages.map((message) => message.messageId)).toEqual(['triggered', 'typed']);
+        expect(messages[0].trigger).toEqual(trigger);
+        expect(messages[0]).not.toHaveProperty('_id');
+        expect(messages[1]).not.toHaveProperty('trigger');
+      }
+
+      for (const message of wire(await getMessages(filter))) {
+        expect(message).not.toHaveProperty('trigger');
+      }
+      for (const message of wire(await getMessages(filter, 'text messageId'))) {
+        expect(message).not.toHaveProperty('trigger');
+      }
+    });
+
     it('strips server-internal fields and dead SERP verticals, keeping rendered data', async () => {
       const conversationId = uuidv4();
       await Message.create({
@@ -2829,6 +3945,51 @@ describe('Message Operations', () => {
   });
 
   describe('getMessagesForSubagentThreadView', () => {
+    it('projects recovery enrollment without exposing private journal metadata', async () => {
+      const conversationId = uuidv4();
+      for (const captured of [false, true, 'deleted'] as const) {
+        await saveMessage(mockCtx, {
+          messageId: `captured-${captured}:user`,
+          conversationId,
+          user: 'user123',
+          text: 'Input',
+          ...(captured
+            ? {
+                subagentContent: {
+                  version: 1 as const,
+                  throughSequence: 12,
+                  ...(captured === 'deleted' ? { deleted: true } : {}),
+                },
+              }
+            : {}),
+        });
+      }
+      const messages = await getMessagesForSubagentThreadView({
+        user: 'user123',
+        conversationId,
+        limit: 3,
+        textCodePointLimit: 100,
+      });
+      expect(messages).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            messageId: 'captured-true:user',
+            contentRecoveryAvailable: true,
+          }),
+          expect.objectContaining({
+            messageId: 'captured-false:user',
+            contentRecoveryAvailable: false,
+          }),
+          expect.objectContaining({
+            messageId: 'captured-deleted:user',
+            contentRecoveryAvailable: false,
+          }),
+        ]),
+      );
+      expect(JSON.stringify(messages)).not.toContain('subagentContent');
+      expect(JSON.stringify(messages)).not.toContain('throughSequence');
+    });
+
     it('bounds text in MongoDB before returning the public projection', async () => {
       const conversationId = uuidv4();
       await saveMessage(mockCtx, {
@@ -3170,8 +4331,8 @@ describe('Message Operations', () => {
           ),
       );
       for (const receipt of message.subagentTask?.controlReceipts ?? []) {
-        expect(Buffer.byteLength(receipt.message ?? '', 'utf8')).toBeLessThanOrEqual(512);
-        expect(receipt.messageTruncated).toBe(true);
+        expect(receipt.message).toHaveLength(4_096);
+        expect(receipt.messageTruncated).not.toBe(true);
         expect(receipt).not.toHaveProperty('fingerprint');
       }
       expect(message.subagentTask).not.toHaveProperty('attemptKey');
@@ -3288,6 +4449,113 @@ describe('Message Operations', () => {
       expect(messages[0].subagentTranscriptProjectionTruncated).toBe(true);
     });
 
+    it.each([1, 2] as const)(
+      'uses projection version %s with steering-aware legacy catch-up',
+      async (version) => {
+        const conversationId = uuidv4();
+        const transcript = JSON.stringify([
+          { type: 'human', data: { content: 'Initial task' } },
+          { type: 'ai', data: { content: 'Before guidance' } },
+          {
+            type: 'human',
+            data: { content: 'Guidance', additional_kwargs: { injected: true, source: 'steer' } },
+          },
+          { type: 'ai', data: { content: 'After guidance' } },
+        ]);
+        const projection = JSON.stringify([
+          { type: 'writing', text: 'Earlier incomplete projection' },
+        ]);
+        await saveMessage(mockCtx, {
+          messageId: 'task-steering:assistant',
+          conversationId,
+          user: 'user123',
+          text: 'Final',
+          subagentTranscript: {
+            taskId: 'task-steering',
+            mode: 'replace',
+            messagesJson: transcript,
+          },
+          subagentActivityProjection: {
+            taskId: 'task-steering',
+            version,
+            activityJson: projection,
+            truncated: false,
+          },
+        });
+        const [message] = await getMessagesForSubagentThreadView({
+          user: 'user123',
+          conversationId,
+          selectedTaskId: 'task-steering',
+          limit: 1,
+          textCodePointLimit: 8192,
+        });
+        if (version === 1) {
+          expect(message.subagentTranscript?.messagesJson).toBe(transcript);
+          expect(message.subagentActivityProjectionJson).toBe(projection);
+        } else {
+          expect(message.subagentActivityProjectionJson).toBe(projection);
+          expect(message.subagentTranscript).toBeUndefined();
+        }
+      },
+    );
+
+    it.each([undefined, 'task-long'] as const)(
+      'retains the legacy fallback beside bounded steering history with selected task %s',
+      async (selectedTaskId) => {
+        const conversationId = uuidv4();
+        const prompt = 'Long current task. '.repeat(575);
+        const projection = JSON.stringify([
+          { type: 'reasoning', text: 'Retained current reasoning.' },
+          { type: 'writing', text: 'Retained current activity.' },
+        ]);
+        const transcript = JSON.stringify([
+          { type: 'human', data: { content: 'Previous task.' } },
+          {
+            type: 'human',
+            data: {
+              content: 'Previous guidance.',
+              additional_kwargs: { injected: true, source: 'steer' },
+            },
+          },
+          { type: 'human', data: { content: prompt } },
+          { type: 'ai', data: { content: 'Current activity.' } },
+        ]);
+        await saveMessage(mockCtx, {
+          messageId: 'task-long:user',
+          conversationId,
+          user: 'user123',
+          text: prompt,
+          isCreatedByUser: true,
+        });
+        await saveMessage(mockCtx, {
+          messageId: 'task-long:assistant',
+          parentMessageId: 'task-long:user',
+          conversationId,
+          user: 'user123',
+          text: 'Result',
+          subagentTranscript: { taskId: 'task-long', mode: 'replace', messagesJson: transcript },
+          subagentActivityProjection: {
+            taskId: 'task-long',
+            version: 1,
+            activityJson: projection,
+            truncated: false,
+          },
+        });
+        const records = await getMessagesForSubagentThreadView({
+          user: 'user123',
+          conversationId,
+          selectedTaskId,
+          limit: 3,
+          textCodePointLimit: 8192,
+        });
+        const input = records.find((message) => message.messageId === 'task-long:user');
+        const assistant = records.find((message) => message.messageId === 'task-long:assistant');
+        expect(input?.textProjectionTruncated).toBe(true);
+        expect(assistant?.subagentActivityProjectionJson).toBe(projection);
+        expect(assistant?.subagentTranscript?.messagesJson).toBe(transcript);
+      },
+    );
+
     it('prefers the bounded settlement projection without materializing its private transcript', async () => {
       const conversationId = uuidv4();
       await saveMessage(mockCtx, {
@@ -3380,6 +4648,76 @@ describe('Message Operations', () => {
           status: 'running',
           statusDerived: true,
         }),
+      ]);
+    });
+
+    /**
+     * A task is two rows: its brief, written when it is dispatched, and its reply, written when
+     * it ends. Once the reply exists it is the task's newest row, so its time alone says when the
+     * task finished and nothing of how long it ran.
+     */
+    it('reports when each task was dispatched beside when its newest row was written', async () => {
+      const conversationId = uuidv4();
+      await Message.create([
+        {
+          user: 'user123',
+          messageId: 'task-done:user',
+          conversationId,
+          isCreatedByUser: true,
+          createdAt: new Date('2026-08-21T10:00:00.000Z'),
+        },
+        {
+          user: 'user123',
+          messageId: 'task-done:assistant',
+          conversationId,
+          isCreatedByUser: false,
+          createdAt: new Date('2026-08-21T10:04:30.000Z'),
+        },
+        {
+          user: 'user123',
+          messageId: 'task-live:user',
+          conversationId,
+          isCreatedByUser: true,
+          createdAt: new Date('2026-08-21T10:05:00.000Z'),
+        },
+        {
+          user: 'user123',
+          messageId: 'task-briefless:assistant',
+          conversationId,
+          isCreatedByUser: false,
+          createdAt: new Date('2026-08-21T09:00:00.000Z'),
+        },
+      ]);
+
+      const times = (record: {
+        tasks: Array<{ messageId: string; createdAt?: Date; startedAt?: Date | null }>;
+      }) =>
+        record.tasks.map((task) => [
+          task.messageId,
+          task.createdAt?.toISOString(),
+          task.startedAt?.toISOString(),
+        ]);
+
+      const [record] = await listSubagentTasksForThreads({
+        user: 'user123',
+        conversationIds: [conversationId],
+        limitPerThread: 5,
+      });
+      expect(times(record)).toEqual([
+        ['task-live:user', '2026-08-21T10:05:00.000Z', '2026-08-21T10:05:00.000Z'],
+        ['task-done:assistant', '2026-08-21T10:04:30.000Z', '2026-08-21T10:00:00.000Z'],
+        /** A reply whose brief is not among the rows read has no start to report. */
+        ['task-briefless:assistant', '2026-08-21T09:00:00.000Z', undefined],
+      ]);
+
+      /** The one newest task per child comes from its own read, and carries its start too. */
+      const [newest] = await listSubagentTasksForThreads({
+        user: 'user123',
+        conversationIds: [conversationId],
+        limitPerThread: 1,
+      });
+      expect(times(newest)).toEqual([
+        ['task-live:user', '2026-08-21T10:05:00.000Z', '2026-08-21T10:05:00.000Z'],
       ]);
     });
 
@@ -3587,6 +4925,28 @@ describe('Message Operations', () => {
   });
 
   describe('deleteMessages', () => {
+    it('does not discover journals for an exact ordinary message id', async () => {
+      const messageId = uuidv4();
+      await saveMessage(mockCtx, {
+        messageId,
+        conversationId: uuidv4(),
+        user: 'user123',
+        text: 'Ordinary chat',
+      });
+      const find = jest.spyOn(Message, 'find');
+      const journalDelete = jest.spyOn(mongoose.models.SubagentContent, 'deleteMany');
+      try {
+        await expect(deleteMessages({ user: 'user123', messageId })).resolves.toMatchObject({
+          deletedCount: 1,
+        });
+        expect(find).not.toHaveBeenCalled();
+        expect(journalDelete).not.toHaveBeenCalled();
+      } finally {
+        find.mockRestore();
+        journalDelete.mockRestore();
+      }
+    });
+
     it('should delete messages with the correct filter', async () => {
       // Save some messages for different users
       await saveMessage(mockCtx, mockMessageData);
@@ -3642,38 +5002,6 @@ describe('Message Operations', () => {
         user: 'victim123',
       });
       expect(originalMessage?.text).toBe('Victim message');
-    });
-
-    it("should not allow deleting messages from another user's conversation", async () => {
-      const victimConversationId = uuidv4();
-      const victimMessageId = 'victim-msg-123';
-
-      // Save a message as the victim
-      await saveMessage(
-        { userId: 'victim123' },
-        {
-          messageId: victimMessageId,
-          conversationId: victimConversationId,
-          text: 'Victim message',
-          user: 'victim123',
-        },
-      );
-
-      // Attacker tries to delete from victim's conversation
-      const result = await deleteMessagesSince('attacker123', {
-        messageId: victimMessageId,
-        conversationId: victimConversationId,
-      });
-
-      expect(result).toBeUndefined();
-
-      // Verify the victim's message still exists
-      const victimMessage = await Message.findOne({
-        messageId: victimMessageId,
-        user: 'victim123',
-      });
-      expect(victimMessage).toBeTruthy();
-      expect(victimMessage?.text).toBe('Victim message');
     });
 
     it("should not allow inserting a new message into another user's conversation", async () => {
@@ -3989,6 +5317,30 @@ describe('Message Operations', () => {
       };
       const result = await saveMessage(mockCtx, mockMessageData);
       expect(result?.expiredAt).toBeNull();
+    });
+
+    it('should force temporary message and set expiredAt when retentionMode is EPHEMERAL even if isTemporary is false', async () => {
+      mockCtx.isTemporary = false;
+      mockCtx.interfaceConfig = {
+        temporaryChatRetention: 24,
+        retentionMode: RetentionMode.EPHEMERAL,
+      };
+      const result = await saveMessage(mockCtx, mockMessageData);
+      expect(result?.isTemporary).toBe(true);
+      expect(result?.expiredAt).toBeDefined();
+      expect(result?.expiredAt).toBeInstanceOf(Date);
+    });
+
+    it('should force temporary message when retentionMode is EPHEMERAL and isTemporary is omitted', async () => {
+      mockCtx.isTemporary = undefined;
+      mockCtx.interfaceConfig = {
+        temporaryChatRetention: 24,
+        retentionMode: RetentionMode.EPHEMERAL,
+      };
+      const result = await saveMessage(mockCtx, mockMessageData);
+      expect(result?.isTemporary).toBe(true);
+      expect(result?.expiredAt).toBeDefined();
+      expect(result?.expiredAt).toBeInstanceOf(Date);
     });
 
     it('should handle missing config gracefully', async () => {
@@ -4554,23 +5906,6 @@ describe('Message Operations', () => {
       expect(doc?.tenantId).toBe('real-tenant');
     });
 
-    it('recordMessage should not write caller-supplied tenantId to the document', async () => {
-      const messageId = uuidv4();
-      const conversationId = uuidv4();
-      await recordMessage({
-        user: 'user123',
-        messageId,
-        conversationId,
-        text: 'Record tenant test',
-        tenantId: 'malicious-tenant',
-      });
-
-      const doc = await Message.findOne({ messageId }).lean();
-      expect(doc).not.toBeNull();
-      expect(doc?.text).toBe('Record tenant test');
-      expect(doc?.tenantId).toBeUndefined();
-    });
-
     it('updateMessage should not write caller-supplied tenantId to the document', async () => {
       const messageId = uuidv4();
       const conversationId = uuidv4();
@@ -4608,6 +5943,39 @@ describe('Message Operations', () => {
         },
       });
     };
+
+    it('keeps expired receipt replay private while denying public body reads', async () => {
+      const conversationId = uuidv4();
+      await createTaskInput(conversationId);
+      await recordSubagentTaskControlReceipt({
+        userId: 'user123',
+        conversationId,
+        taskId: 'task-1',
+        receipt: {
+          invocationId: 'expired-read',
+          fingerprint: 'private',
+          controlId: 'control',
+          action: 'steer',
+          status: 'accepted',
+          message: 'retained body',
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+      });
+      const identity = {
+        userId: 'user123',
+        conversationId,
+        taskId: 'task-1',
+        invocationId: 'expired-read',
+      };
+      expect(await getSubagentTaskControlReceipt({ ...identity, activeOnly: true })).not.toBeNull();
+      await Message.updateOne(
+        { user: 'user123', conversationId, messageId: 'task-1:user' },
+        { $set: { expiredAt: new Date(Date.now() - 1000) } },
+      );
+      expect(await getSubagentTaskControlReceipt({ ...identity, activeOnly: true })).toBeNull();
+      expect(await getSubagentTaskControlReceipt(identity)).not.toBeNull();
+    });
 
     it('advances one invocation monotonically and enforces ownership', async () => {
       const conversationId = uuidv4();
@@ -5464,5 +6832,175 @@ describe('Message Operations', () => {
         }),
       ).resolves.toEqual({ status: 'not_found' });
     });
+  });
+});
+
+describe('receipt-backed claim release before projection', () => {
+  it('allows a missing message only when the receipt owner explicitly opts in', async () => {
+    const input = {
+      userId: new mongoose.Types.ObjectId().toString(),
+      conversationId: 'missing-conversation',
+      messageId: 'missing-parent',
+      kind: 'wakeup' as const,
+      claimId: 'batch-root',
+    };
+    await expect(releaseBackgroundToolResultClaims(input)).resolves.toBe(false);
+    await expect(
+      releaseBackgroundToolResultClaims({ ...input, allowMissingMessage: true }),
+    ).resolves.toBe(true);
+  });
+});
+
+describe('receipt batch projection epochs', () => {
+  it('does not let delayed cleanup remove a successor claim on the same logical request', async () => {
+    await Message.create({
+      messageId: 'epoch-parent',
+      conversationId: 'epoch-conversation',
+      user: 'epoch-owner',
+      isCreatedByUser: false,
+      unfinished: false,
+      content: [
+        {
+          type: 'tool_call',
+          tool_call: {
+            id: 'epoch-call',
+            output: 'done',
+            backgroundTask: {
+              taskId: 'epoch-task',
+              toolName: 'tool',
+              status: 'completed',
+              completionWakeup: true,
+              completionReceipt: true,
+            },
+          },
+        },
+      ],
+    });
+    const input = {
+      userId: 'epoch-owner',
+      conversationId: 'epoch-conversation',
+      messageId: 'epoch-parent',
+      taskId: 'epoch-task',
+      kind: 'wakeup' as const,
+      claimId: 'logical-root',
+      limit: 1,
+    };
+    expect((await claimBackgroundToolResults({ ...input, batchId: 'old' })).status).toBe(
+      'acquired',
+    );
+    let pause: () => void = () => undefined;
+    let resume: () => void = () => undefined;
+    const paused = new Promise<void>((resolve) => {
+      pause = resolve;
+    });
+    const barrier = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    const update = Message.findOneAndUpdate.bind(Message);
+    const oldCleanup = jest.spyOn(Message, 'findOneAndUpdate').mockImplementationOnce((...args) => {
+      const query = update(...args);
+      const execute = query.exec.bind(query);
+      jest.spyOn(query, 'exec').mockImplementationOnce(async () => {
+        pause();
+        await barrier;
+        return execute();
+      });
+      return query;
+    });
+    const predecessor = releaseBackgroundToolResultClaims({ ...input, batchId: 'old' });
+    await paused;
+    expect(await releaseBackgroundToolResultClaims({ ...input, batchId: 'old' })).toBe(true);
+    expect((await claimBackgroundToolResults({ ...input, batchId: 'new' })).status).toBe(
+      'acquired',
+    );
+    resume();
+    expect(await predecessor).toBe(true);
+    oldCleanup.mockRestore();
+    expect((await claimBackgroundToolResults({ ...input, batchId: 'new' })).status).toBe(
+      'acquired',
+    );
+    expect(await claimBackgroundToolResults({ ...input, batchId: 'old' })).toMatchObject({
+      status: 'claimed',
+      claim: { batchId: 'new' },
+    });
+  });
+});
+
+describe('disconnect snapshot writes', () => {
+  const ctx = { userId: 'owner' };
+  const snapshot = () => ({
+    messageId: uuidv4(),
+    conversationId: uuidv4(),
+    text: 'partial',
+    unfinished: true,
+    isCreatedByUser: false,
+  });
+
+  it.each([false, true, undefined])(
+    '@scenario:preserve-existing keeps an existing response with unfinished=%s',
+    async (unfinished) => {
+      const partial = snapshot();
+      await saveMessage(ctx, { ...partial, text: 'terminal', unfinished });
+      expect(await saveMessage(ctx, partial, { snapshot: 'insert' })).toBeNull();
+      expect(await Message.findOne({ messageId: partial.messageId })).toMatchObject({
+        text: 'terminal',
+      });
+    },
+  );
+
+  it.each(['owned', 'legacy', 'different generation', 'newer revision'])(
+    '@scenario:snapshot-owner settles only its recorded Mongo revision (%s)',
+    async (variant) => {
+      const partial = snapshot();
+      const owner = { streamId: 'stream', createdAt: 123 };
+      await saveMessage(ctx, partial, {
+        snapshot: 'insert',
+        ...(variant !== 'legacy' && { snapshotOwner: owner }),
+      });
+      if (variant === 'newer revision') await saveMessage(ctx, { ...partial, text: 'changed' });
+      const finalized = await createMessageMethods(mongoose).settleCompactionSnapshot(
+        { ...ctx, ...partial, ...owner, createdAt: variant === 'different generation' ? 124 : 123 },
+        () => [{ type: 'error', error: 'interrupted' }],
+      );
+      expect(finalized).toBe(variant === 'owned');
+      expect(await Message.findOne({ messageId: partial.messageId })).toMatchObject({
+        unfinished: variant !== 'owned',
+        error: variant === 'owned',
+      });
+    },
+  );
+
+  it('@scenario:refresh-owned refreshes its own revision until a stopped response replaces it', async () => {
+    const partial = snapshot();
+    const first = await saveMessage(ctx, partial, { snapshot: 'insert' });
+    expect(first).toMatchObject({ text: 'partial', __v: 0 });
+    const second = await saveMessage(
+      ctx,
+      { ...partial, text: 'more' },
+      {
+        snapshot: { id: String(first?._id), version: first?.__v ?? 0 },
+      },
+    );
+    expect(second).toMatchObject({ text: 'more', __v: 1 });
+    await saveMessage(ctx, { ...partial, text: 'stopped' });
+    expect(
+      await saveMessage(ctx, partial, {
+        snapshot: { id: String(second?._id), version: second?.__v ?? 0 },
+      }),
+    ).toBeNull();
+    expect(await Message.findOne({ messageId: partial.messageId })).toMatchObject({
+      text: 'stopped',
+    });
+  });
+
+  it('@scenario:promote promotes a partial compaction once and preserves a terminal winner', async () => {
+    const partial = snapshot();
+    await saveMessage(ctx, partial);
+    const terminal = { ...partial, unfinished: false, text: 'promoted' };
+    expect(await saveMessage(ctx, terminal, { snapshot: 'promote' })).toMatchObject(terminal);
+    expect(
+      await saveMessage(ctx, { ...terminal, text: 'stale' }, { snapshot: 'promote' }),
+    ).toBeNull();
+    expect(await Message.findOne({ messageId: partial.messageId })).toMatchObject(terminal);
   });
 });

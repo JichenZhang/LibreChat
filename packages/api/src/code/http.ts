@@ -1,6 +1,6 @@
 import { nanoid } from 'nanoid';
-import { EModelEndpoint } from 'librechat-data-provider';
 import { logger, type AppConfig } from '@librechat/data-schemas';
+import { EModelEndpoint, isCodeWorkspaceCheckoutAvailable } from 'librechat-data-provider';
 import type { CodeEnvironmentMode, CodeWorkspaceSelection } from 'librechat-data-provider';
 import type { Response } from 'express';
 import type {
@@ -333,7 +333,7 @@ export function createCodeEnvironmentHttpHandlers(deps: CodeEnvironmentHttpDeps)
   async function assertWorkspaceRegistered(
     policy: WorkerPolicy,
     selection: CodeWorkspaceSelection,
-    previousWorkspaceId?: string,
+    previous?: CodeWorkspaceSelection,
   ): Promise<void> {
     const target = selectWorkerTarget(policy, selection.environmentId);
     if (target == null) {
@@ -363,13 +363,51 @@ export function createCodeEnvironmentHttpHandlers(deps: CodeEnvironmentHttpDeps)
     if (!current.workspaces || !current.operations) {
       throw new CodeWorkspaceSelectionError('unsupported');
     }
-    if (!current.workspaces.some(({ id }) => id === selection.workspaceId)) {
+    const workspace = current.workspaces.find(({ id }) => id === selection.workspaceId);
+    if (workspace == null) {
       throw new CodeWorkspaceSelectionError('missing');
     }
+    const configuration = policy.configurations.find(({ id }) => id === selection.environmentId);
+    const effectiveEnvironment = configuration
+      ? configuredAttachedControlPlane(policy.effectiveConfig, configuration.controlPlaneId ?? '')
+      : configuredControlPlane(policy.effectiveConfig, selection.environmentId);
     if (
-      previousWorkspaceId != null &&
-      previousWorkspaceId !== selection.workspaceId &&
-      current.workspaces.some(({ id }) => id === previousWorkspaceId)
+      !isCodeWorkspaceCheckoutAvailable(
+        selection,
+        workspace,
+        effectiveEnvironment?.configSchema?.workspaces?.allowCheckoutSelection === true,
+      )
+    ) {
+      throw new CodeWorkspaceSelectionError('unsupported');
+    }
+    if (selection.additionalWorkspaceIds?.length) {
+      if (effectiveEnvironment?.configSchema?.workspaces?.allowAdditionalWorkspaces !== true) {
+        throw new CodeWorkspaceSelectionError('unsupported');
+      }
+      const retained = previous?.additionalWorkspaceIds ?? [];
+      const removing =
+        previous?.workspaceId === selection.workspaceId &&
+        previous.checkout === selection.checkout &&
+        selection.additionalWorkspaceIds.length < retained.length &&
+        selection.additionalWorkspaceIds.every((id) => retained.includes(id));
+      for (const id of removing ? [] : selection.additionalWorkspaceIds) {
+        const additional = current.workspaces.find((workspace) => workspace.id === id);
+        if (additional == null) throw new CodeWorkspaceSelectionError('missing');
+        if (
+          !isCodeWorkspaceCheckoutAvailable(
+            selection,
+            additional,
+            effectiveEnvironment.configSchema?.workspaces?.allowCheckoutSelection === true,
+          )
+        ) {
+          throw new CodeWorkspaceSelectionError('unsupported');
+        }
+      }
+    }
+    if (
+      previous != null &&
+      previous.workspaceId !== selection.workspaceId &&
+      current.workspaces.some(({ id }) => id === previous.workspaceId)
     ) {
       throw new CodeWorkspaceSelectionError('locked');
     }
@@ -457,7 +495,7 @@ export function createCodeEnvironmentHttpHandlers(deps: CodeEnvironmentHttpDeps)
             selection,
             conversation.codeWorkspaces?.find(
               ({ environmentId }) => environmentId === selection.environmentId,
-            )?.workspaceId,
+            ),
           ),
         ),
       );

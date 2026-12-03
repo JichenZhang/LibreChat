@@ -1,4 +1,5 @@
-import { memo, useCallback, useEffect, useRef } from 'react';
+import { memo, useCallback, useEffect, useRef, useMemo, useState } from 'react';
+import { atom, useAtom } from 'jotai';
 import { EarthIcon } from 'lucide-react';
 import { ControlCombobox } from '@librechat/client';
 import { useFormContext, Controller } from 'react-hook-form';
@@ -13,6 +14,7 @@ import type { TAgentCapabilities, AgentForm } from '~/common';
 import { cn, createProviderOption, processAgentOption, getDefaultAgentFormValues } from '~/utils';
 import { useListAgentsQuery, useGetStartupConfig } from '~/data-provider';
 import { useLocalize, useAgentDefaultPermissionLevel } from '~/hooks';
+import MineFilterToggle from '~/components/Agents/MineFilterToggle';
 import { mergeDirtyToolsWithServerActions } from './agentTools';
 
 const keys = new Set(Object.keys(defaultAgentFormValues));
@@ -28,15 +30,22 @@ function AgentSelect({
   setCurrentAgentId,
   createMutation,
   defaultStatefulCodeEnvironment,
+  formReady = true,
 }: {
   selectedAgentId: string | null;
   agentQuery: QueryObserverResult<Agent>;
   setCurrentAgentId: React.Dispatch<React.SetStateAction<string | undefined>>;
   createMutation: UseMutationResult<Agent, Error, AgentCreateParams>;
   defaultStatefulCodeEnvironment: StatefulCodeEnvironment;
+  /** Editors hydrate only once the expanded configuration is available. */
+  formReady?: boolean;
 }) {
   const localize = useLocalize();
+  const mineAtom = useMemo(() => atom(false), []);
+  const [mine, setMine] = useAtom(mineAtom);
+  const [mounted, setMounted] = useState(false);
   const lastSelectedAgent = useRef<string | null>(null);
+  const loadedAgent = useRef<string>();
   const {
     control,
     getValues,
@@ -52,8 +61,8 @@ function AgentSelect({
   const { data: startupConfig } = useGetStartupConfig();
   const selectorLimit = normalizeAgentSelectorLimit(startupConfig?.interface?.agentSelectorLimit);
 
-  const { data: agents = null } = useListAgentsQuery(
-    { requiredPermission: permissionLevel },
+  const { data: listedAgents = null } = useListAgentsQuery(
+    { requiredPermission: permissionLevel, ...(mine ? { mine: 1 as const } : {}) },
     {
       select: (res) =>
         res.data.map((agent) =>
@@ -66,6 +75,24 @@ function AgentSelect({
         ),
     },
   );
+
+  const agents = useMemo(() => {
+    const currentAgent = agentQuery.data;
+    if (
+      !mine ||
+      !currentAgent ||
+      currentAgent.id !== selectedAgentId ||
+      listedAgents?.some((agent) => agent.id === selectedAgentId)
+    ) {
+      return listedAgents;
+    }
+    return [
+      ...(listedAgents ?? []),
+      processAgentOption({
+        agent: { ...currentAgent, name: currentAgent.name || currentAgent.id },
+      }),
+    ];
+  }, [listedAgents, mine, agentQuery.data, selectedAgentId]);
 
   const resetAgentForm = useCallback(
     (fullAgent: Agent, preserveDirtyValues = false) => {
@@ -98,6 +125,8 @@ function AgentSelect({
         agentTools.push(tool);
       });
 
+      const instructionsPrompt = fullAgent.instructionsPrompt ?? null;
+
       const formValues: Partial<AgentForm & TAgentCapabilities> = {
         ...capabilities,
         agent: update,
@@ -107,14 +136,19 @@ function AgentSelect({
         category: fullAgent.category || 'general',
         // Make sure support_contact is properly loaded
         support_contact: fullAgent.support_contact,
+        conversation_starters: fullAgent.conversation_starters ?? [],
+        conversation_starter_draft: '',
         avatar_file: null,
         avatar_preview: fullAgent.avatar?.filepath ?? '',
         avatar_action: null,
         stateful_code_environment: fullAgent.stateful_code_environment ?? 'user',
         code_environment_id: fullAgent.code_environment_id,
+        code_environment_ids: fullAgent.code_environment_ids ?? [],
         repositoryInstructions: fullAgent.repositoryInstructions,
         code_workspace_id: fullAgent.code_workspace_id,
         git_identity: fullAgent.git_identity,
+        instructionsSource: instructionsPrompt == null ? 'inline' : 'prompt',
+        instructionsPrompt,
       };
 
       Object.entries(fullAgent).forEach(([name, value]) => {
@@ -220,35 +254,30 @@ function AgentSelect({
 
       createMutation.reset();
       if (!agentExists) {
+        loadedAgent.current = undefined;
         setCurrentAgentId(undefined);
         return reset(getDefaultAgentFormValues(defaultStatefulCodeEnvironment));
       }
 
       setCurrentAgentId(selectedId);
-      const agent = agentQuery.data;
-      if (!agent) {
-        console.warn('Agent not found');
-        return;
-      }
-
-      resetAgentForm(agent);
     },
-    [
-      agents,
-      createMutation,
-      setCurrentAgentId,
-      agentQuery.data,
-      resetAgentForm,
-      reset,
-      defaultStatefulCodeEnvironment,
-    ],
+    [agents, createMutation, setCurrentAgentId, reset, defaultStatefulCodeEnvironment],
   );
 
+  // Cached data can be available before the parent form has subscribed to resets.
+  useEffect(() => setMounted(true), []);
+
   useEffect(() => {
-    if (agentQuery.data && agentQuery.isSuccess) {
-      resetAgentForm(agentQuery.data, true);
+    const agent = agentQuery.data;
+    if (!mounted || !formReady || !agent || !agentQuery.isSuccess) {
+      if (!agent) {
+        loadedAgent.current = undefined;
+      }
+      return;
     }
-  }, [agentQuery.data, agentQuery.isSuccess, resetAgentForm]);
+    resetAgentForm(agent, loadedAgent.current === agent.id);
+    loadedAgent.current = agent.id;
+  }, [agentQuery.data, agentQuery.isSuccess, formReady, mounted, resetAgentForm]);
 
   useEffect(() => {
     let timerId: NodeJS.Timeout | null = null;
@@ -285,6 +314,7 @@ function AgentSelect({
           selectPlaceholder={field?.value?.value ?? createAgent}
           iconSide="right"
           searchPlaceholder={localize('com_agents_search_name')}
+          searchActions={<MineFilterToggle iconOnly checked={mine} onCheckedChange={setMine} />}
           popoverMaxHeight={SELECTOR_MAX_HEIGHT}
           unsearchedLimit={selectorLimit}
           SelectIcon={field?.value?.icon}
@@ -320,7 +350,8 @@ const MemoizedAgentSelect = memo(
     prevProps.agentQuery.data === nextProps.agentQuery.data &&
     prevProps.agentQuery.isSuccess === nextProps.agentQuery.isSuccess &&
     prevProps.createMutation.data?.id === nextProps.createMutation.data?.id &&
-    prevProps.createMutation.isLoading === nextProps.createMutation.isLoading,
+    prevProps.createMutation.isLoading === nextProps.createMutation.isLoading &&
+    prevProps.formReady === nextProps.formReady,
 );
 MemoizedAgentSelect.displayName = 'AgentSelect';
 

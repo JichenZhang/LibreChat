@@ -1,21 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useRecoilValue } from 'recoil';
+import { NAV_CLEARANCE } from '@librechat/chat/components';
 import { Alert, Button, TextareaAutosize } from '@librechat/client';
 import { useUpdateMessageContentMutation } from 'librechat-data-provider/react-query';
+import { findRerunParent, getPartText, isEditablePart, withPartText } from '@librechat/chat';
 import {
   ContentTypes,
   findMessageById,
   stripReasoningLabelMetadata,
 } from 'librechat-data-provider';
-import type { TMessageContentParts } from 'librechat-data-provider';
+import type { StoredContentPart, TMessageContentParts } from 'librechat-data-provider';
 import type { ReactNode } from 'react';
-import { useMessagesConversation, useMessagesOperations } from '~/Providers';
-import { getPartText, isEditablePart, withPartText } from './editableParts';
-import { findRerunParent } from './rerunParent';
-import { useGetAddedConvo } from '~/hooks/Chat';
+import { useMessagePartsHost } from '~/Providers/MessagePartsHostContext';
+import useGetAddedConvo from '~/hooks/Conversations/useGetAddedConvo';
 import { useLocalize } from '~/hooks';
 import { cn } from '~/utils';
-import store from '~/store';
 
 type EditableType = ContentTypes.TEXT | ContentTypes.THINK;
 
@@ -27,14 +25,14 @@ type EditablePart = {
 };
 
 type EditContentPartsProps = {
-  content: Array<TMessageContentParts | undefined>;
+  content: Array<StoredContentPart | undefined>;
   contentIndexOffset?: number;
   messageId: string;
   isSubmitting: boolean;
   enterEdit: (cancel?: boolean) => void | null | undefined;
   siblingIdx: number | null;
   setSiblingIdx: (value: number) => void;
-  renderReadOnlyPart: (part: TMessageContentParts, index: number, isLastPart: boolean) => ReactNode;
+  renderReadOnlyPart: (part: StoredContentPart, index: number, isLastPart: boolean) => ReactNode;
 };
 
 export default function EditContentParts({
@@ -48,9 +46,9 @@ export default function EditContentParts({
   renderReadOnlyPart,
 }: EditContentPartsProps) {
   const localize = useLocalize();
-  const isRTL = useRecoilValue(store.chatDirection).toLowerCase() === 'rtl';
-  const { conversation } = useMessagesConversation();
-  const { ask, getMessages, setMessages } = useMessagesOperations();
+  const { useChatDirection, useMessagesEditing } = useMessagePartsHost();
+  const chatDirection = useChatDirection();
+  const { conversation, ask, getMessages, setMessages } = useMessagesEditing();
   const getAddedConvo = useGetAddedConvo();
   const firstEditorRef = useRef<HTMLTextAreaElement | null>(null);
   const [saveError, setSaveError] = useState(false);
@@ -242,9 +240,10 @@ export default function EditContentParts({
             conversationId: editedMessage.conversationId,
           },
           {
-            overrideFiles: editedMessage.files,
+            overrideFiles: editedMessage.files ?? [],
             overrideManualSkills: editedMessage.manualSkills,
             overrideQuotes: editedMessage.quotes,
+            overrideReasoning: editedMessage.reasoningOverride ?? null,
             addedConvo: getAddedConvo() || undefined,
           },
         ) === false;
@@ -269,6 +268,7 @@ export default function EditContentParts({
               targetResponseMessageId: messageId,
               overrideManualSkills: parentMessage.manualSkills,
               overrideQuotes: parentMessage.quotes,
+              overrideReasoning: parentMessage.reasoningOverride ?? null,
               addedConvo: getAddedConvo() || undefined,
             },
           ) === false;
@@ -295,6 +295,7 @@ export default function EditContentParts({
               isEdited: true,
               overrideManualSkills: parentMessage.manualSkills,
               overrideQuotes: parentMessage.quotes,
+              overrideReasoning: parentMessage.reasoningOverride ?? null,
               addedConvo: getAddedConvo() || undefined,
             },
           ) === false;
@@ -394,11 +395,15 @@ export default function EditContentParts({
           return (
             <label
               key={`editor-${messageId}-${absoluteIndex}`}
-              dir={isRTL ? 'rtl' : 'ltr'}
-              className="flex min-w-0 flex-col gap-1.5 text-xs font-medium text-text-secondary"
+              dir={chatDirection === 'auto' ? undefined : chatDirection}
+              className={cn(
+                'text-text-secondary flex min-w-0 flex-col gap-1.5 text-xs font-medium',
+                NAV_CLEARANCE.pad,
+              )}
             >
               {label}
               <TextareaAutosize
+                focusOutline="hidden"
                 ref={editablePart === editableParts[0] ? firstEditorRef : undefined}
                 value={drafts[absoluteIndex]}
                 onChange={(event) =>
@@ -416,13 +421,11 @@ export default function EditContentParts({
                 }
                 disabled={isBusy}
                 minRows={3}
-                dir={isRTL ? 'rtl' : 'ltr'}
+                dir={chatDirection}
                 className={cn(
                   'message-editor-text max-h-[65vh] min-h-24 w-full resize-y rounded-lg',
-                  'border border-border-medium bg-surface-tertiary-alt px-3 py-2',
-                  'font-normal text-text-primary',
-                  'focus-visible:outline-none',
-                  isRTL ? 'text-right' : 'text-left',
+                  'border-border-medium bg-surface-tertiary-alt border px-3 py-2',
+                  'text-text-primary text-start font-normal',
                   'disabled:opacity-50 md:max-h-[75vh]',
                 )}
               />
@@ -434,9 +437,11 @@ export default function EditContentParts({
       {/* The actions wrap rather than hold one unbreakable row: on a 320px assistant
           turn the identity column and page padding leave less width than the three
           English labels need, and a translated label needs more still. */}
-      <footer className="flex flex-wrap items-center justify-between gap-2">
+      <footer
+        className={cn('flex flex-wrap items-center justify-between gap-2', NAV_CLEARANCE.pad)}
+      >
         <span
-          className="line-clamp-2 min-w-0 flex-1 text-xs text-text-secondary"
+          className="text-text-secondary line-clamp-2 min-w-0 flex-1 text-xs"
           aria-live="polite"
         >
           {getStatusMessage()}

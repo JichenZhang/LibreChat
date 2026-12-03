@@ -1,6 +1,6 @@
 import mongoose, { Schema } from 'mongoose';
 import { FileContext, FileSources } from 'librechat-data-provider';
-import type { RunFileProvenance } from 'librechat-data-provider';
+import type { RunFileProvenance, CodeOutputProvenance } from 'librechat-data-provider';
 import type { IMongoFile } from '~/types';
 import { codeEnvRefMapSchema, codeEnvRefSchema } from './codeEnvRef';
 
@@ -24,6 +24,14 @@ const workspaceCopySchema = new Schema(
     path: { type: String, required: true },
     status: { type: String, enum: ['claimed', 'ready'], required: true },
     claimId: { type: String, required: true },
+  },
+  { _id: false },
+);
+
+const codeOutputProvenanceSchema = new Schema<CodeOutputProvenance>(
+  {
+    messageId: { type: String, required: true },
+    sha256: { type: String, required: true, match: /^[a-f0-9]{64}$/ },
   },
   { _id: false },
 );
@@ -61,15 +69,26 @@ const file: Schema<IMongoFile> = new Schema(
       type: String,
       required: true,
     },
+    originalName: String,
     filepath: {
       type: String,
       required: true,
     },
+    trashedAt: Date,
+    trashUploadExpiry: Date,
+    purgeAfter: Date,
+    purgeStartedAt: Date,
+    purgeRetryable: Boolean,
     storageKey: {
       type: String,
     },
     storageRegion: {
       type: String,
+    },
+    storageOperations: {
+      provisioning: { type: [String], default: undefined },
+      deleting: { type: String, default: undefined },
+      deletionPending: { type: Boolean, default: undefined },
     },
     object: {
       type: String,
@@ -78,6 +97,15 @@ const file: Schema<IMongoFile> = new Schema(
     },
     embedded: {
       type: Boolean,
+    },
+    embeddingOwnersTrackedAt: {
+      type: Date,
+      default: undefined,
+      immutable: true,
+    },
+    embeddingOwnersComplete: {
+      type: Boolean,
+      default: undefined,
     },
     type: {
       type: String,
@@ -144,6 +172,7 @@ const file: Schema<IMongoFile> = new Schema(
     width: Number,
     height: Number,
     metadata: {
+      codeOutput: { type: codeOutputProvenanceSchema, default: undefined },
       runFile: {
         type: runFileProvenanceSchema,
         default: undefined,
@@ -155,6 +184,10 @@ const file: Schema<IMongoFile> = new Schema(
       },
       codeEnvRefs: {
         type: codeEnvRefMapSchema,
+        default: undefined,
+      },
+      codeEnvSource: {
+        type: codeEnvRefSchema,
         default: undefined,
       },
       /** Dispatch-order stamp of the last writer (or claimant, on insert):
@@ -170,6 +203,16 @@ const file: Schema<IMongoFile> = new Schema(
        *  is shared. */
       embeddedEntities: {
         type: [String],
+        default: undefined,
+      },
+      /** Retains the code destination when confirmed deletion clears its pointers. */
+      codeDestination: {
+        type: Boolean,
+        default: undefined,
+      },
+      /** Retains the search destination when confirmed deletion clears its vectors. */
+      searchDestination: {
+        type: Boolean,
         default: undefined,
       },
       /** The user named this file's destination, through the chooser or by requesting a
@@ -188,6 +231,13 @@ const file: Schema<IMongoFile> = new Schema(
       },
       workspaceCopy: {
         type: workspaceCopySchema,
+        default: undefined,
+      },
+      /** Copies placed in attached workspaces, keyed by opaque target digests; written only
+       *  through `recordFileWorkspaceImport`. Mixed for the same dotted-key reason as
+       *  `codeEnvRefs`. */
+      workspaceImports: {
+        type: Schema.Types.Mixed,
         default: undefined,
       },
     },
@@ -226,6 +276,16 @@ const file: Schema<IMongoFile> = new Schema(
        * for different content can be delayed but not stranded. */
       type: Date,
     },
+    retentionHold: {
+      /* Set while a permanent holder keeps a file that retention would
+       * otherwise have expired: the file has no `expiredAt`, and this is
+       * the latest of the deadline it had, a dated holder's, and a day
+       * after a holder last took it, so it can be dated again once nothing
+       * permanent references it. Absent on every other file, so a plain
+       * library upload is never touched. */
+      type: Date,
+      select: false,
+    },
   },
   {
     timestamps: true,
@@ -233,6 +293,18 @@ const file: Schema<IMongoFile> = new Schema(
 );
 
 file.index({ expiredAt: 1 });
+file.index(
+  { user: 1, tenantId: 1, context: 1, _id: -1 },
+  { name: 'project_file_picker', partialFilterExpression: { embedded: true } },
+);
+file.index(
+  { user: 1, tenantId: 1, context: 1, _id: -1 },
+  {
+    name: 'project_file_picker_search_destination',
+    partialFilterExpression: { 'metadata.searchDestination': true },
+  },
+);
+file.index({ user: 1, tenantId: 1, trashedAt: 1, updatedAt: -1, _id: -1 });
 file.index({ createdAt: 1, updatedAt: 1 });
 file.index(
   { filename: 1, conversationId: 1, context: 1, tenantId: 1 },
@@ -254,5 +326,12 @@ file.index(
     partialFilterExpression: { context: FileContext.run_artifact },
   },
 );
+
+file.index(
+  { user: 1, tenantId: 1, trashedAt: -1, _id: -1 },
+  { partialFilterExpression: { trashedAt: { $exists: true } } },
+);
+file.index({ purgeAfter: 1 }, { partialFilterExpression: { purgeAfter: { $exists: true } } });
+file.index({ retentionHold: 1 }, { partialFilterExpression: { retentionHold: { $exists: true } } });
 
 export default file;

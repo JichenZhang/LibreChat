@@ -1,5 +1,6 @@
 import '@testing-library/jest-dom/extend-expect';
 import { fireEvent, render, screen } from '@testing-library/react';
+import type { AgentSubagentsConfig } from 'librechat-data-provider';
 import type { SVGProps } from 'react';
 import ToolsMarketplaceDialog from '../ToolsMarketplaceDialog';
 
@@ -9,6 +10,13 @@ let mockWatchedTools: string[] = [];
 let mockExecuteCode = false;
 let mockMcpServersMap = new Map<string, object>();
 let mockIsDesktop = true;
+let mockCapabilities = ['execute_code', 'tools', 'subagents'];
+let mockSubagents: AgentSubagentsConfig = {
+  enabled: false,
+  allowSelf: false,
+  agent_ids: ['reviewer'],
+};
+let mockEdges: Array<{ from: string; to: string; edgeType?: 'handoff' | 'direct' }> = [];
 
 jest.mock('react-hook-form', () => ({
   useFormContext: () => ({
@@ -18,6 +26,8 @@ jest.mock('react-hook-form', () => ({
   }),
   useWatch: ({ name }: { name: string }) => {
     const map: Record<string, unknown> = {
+      subagents: mockSubagents,
+      edges: mockEdges,
       tools: mockWatchedTools,
       skills: [],
       execute_code: mockExecuteCode,
@@ -34,7 +44,7 @@ jest.mock('react-hook-form', () => ({
 
 jest.mock('~/Providers', () => ({
   useAgentPanelContext: () => ({
-    agentsConfig: { capabilities: ['execute_code', 'tools'] },
+    agentsConfig: { capabilities: mockCapabilities },
     regularTools: [{ pluginKey: 'dalle', name: 'DALL-E', description: 'Images' }],
     mcpServersMap: mockMcpServersMap,
     actions: [],
@@ -63,7 +73,6 @@ jest.mock('@ariakit/react/menu', () => ({
 }));
 
 jest.mock('~/data-provider', () => ({
-  useListSkillsQuery: () => ({ data: { skills: [] }, isLoading: false }),
   useGetToolFavoritesQuery: () => ({ data: [] }),
 }));
 
@@ -102,6 +111,8 @@ jest.mock('../hooks', () => {
       });
       const selected = deriveSelectedItems(
         {
+          subagents: useWatch({ name: 'subagents' }),
+          edges: useWatch({ name: 'edges' }),
           execute_code: (useWatch({ name: 'execute_code' }) ?? false) as boolean,
           web_search: (useWatch({ name: 'web_search' }) ?? false) as boolean,
           file_search: (useWatch({ name: 'file_search' }) ?? false) as boolean,
@@ -115,6 +126,7 @@ jest.mock('../hooks', () => {
         },
         catalog,
         agentActions,
+        agentsConfig?.capabilities ?? [],
       );
       return { catalog, selected, tools };
     },
@@ -128,6 +140,7 @@ jest.mock('@librechat/client', () => {
     ({ children, asChild, ...rest }: any) =>
       React.createElement(asChild ? React.Fragment : tag, asChild ? null : rest, children);
   return {
+    TooltipAnchor: ({ render }: any) => render,
     Button: ({ children, onClick, asChild, ...rest }: any) =>
       asChild
         ? React.createElement(React.Fragment, null, children)
@@ -173,6 +186,9 @@ describe('ToolsMarketplaceDialog', () => {
     mockToggleFavorite.mockClear();
     mockFavoriteKeys = new Set<string>();
     mockIsDesktop = true;
+    mockCapabilities = ['execute_code', 'tools', 'subagents'];
+    mockSubagents = { enabled: false, allowSelf: false, agent_ids: ['reviewer'] };
+    mockEdges = [];
     mockFileEntries = { contextFiles: [], knowledgeFiles: [], codeFiles: [] };
   });
 
@@ -408,5 +424,93 @@ describe('ToolsMarketplaceDialog', () => {
     expect(screen.queryByText('com_ui_tools_create_new')).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /com_ui_tools_view_favorites/ }));
     expect(screen.getByText('com_ui_tools_view_favorites_empty')).toBeInTheDocument();
+  });
+});
+
+describe('native collaboration tools', () => {
+  beforeEach(() => {
+    mockCapabilities = ['execute_code', 'tools', 'subagents'];
+    mockSetValue.mockClear();
+    mockGetValues.mockReset();
+    mockGetValues.mockReturnValue([]);
+    mockSubagents = { enabled: false, allowSelf: false, agent_ids: ['reviewer'] };
+    mockEdges = [];
+  });
+
+  test.each(['subagents', 'handoffs'] as const)(
+    'the marketplace removes %s independently',
+    (id) => {
+      mockSubagents = { enabled: true, allowSelf: false, agent_ids: ['reviewer'] };
+      mockEdges = [
+        { from: 'parent', to: 'reviewer' },
+        { from: 'parent', to: 'other', edgeType: 'direct' },
+      ];
+      mockGetValues.mockImplementation((name: string) =>
+        name === 'subagents' ? mockSubagents : mockEdges,
+      );
+      render(<ToolsMarketplaceDialog open onOpenChange={jest.fn()} agentId="a1" />);
+      fireEvent.click(
+        screen.getByRole('button', {
+          name: new RegExp(id === 'subagents' ? 'com_ui_agent_subagents' : 'com_ui_agent_handoffs'),
+        }),
+      );
+      expect(mockSetValue.mock.calls).toEqual(
+        id === 'subagents'
+          ? [['subagents', { ...mockSubagents, enabled: false }, { shouldDirty: true }]]
+          : [['edges', [mockEdges[1]], { shouldDirty: true }]],
+      );
+    },
+  );
+
+  test('adding subagents enables the retained configuration without touching handoffs', () => {
+    mockGetValues.mockImplementation(() => mockSubagents);
+    render(<ToolsMarketplaceDialog open onOpenChange={jest.fn()} agentId="a1" />);
+    fireEvent.click(screen.getByRole('button', { name: /com_ui_agent_subagents/ }));
+    expect(mockSetValue.mock.calls).toEqual([
+      ['subagents', { ...mockSubagents, enabled: true }, { shouldDirty: true }],
+    ]);
+  });
+
+  test.each([undefined, true])(
+    'graph-only deployments offer configuration for legacy teams and removal after explicit opt-in (%s)',
+    (graphsEnabled) => {
+      mockCapabilities = ['subagent_graphs'];
+      mockSubagents = {
+        enabled: true,
+        graphsEnabled,
+        graphs: [
+          {
+            type: 'team',
+            name: 'Team',
+            description: 'Work',
+            agent_ids: ['reviewer'],
+            entry_agent_id: 'reviewer',
+            result_agent_id: 'reviewer',
+            edges: [],
+          },
+        ],
+      };
+      mockGetValues.mockImplementation(() => mockSubagents);
+      render(<ToolsMarketplaceDialog open onOpenChange={jest.fn()} agentId="a1" />);
+      const card = screen.getByRole('button', { name: /com_ui_agent_graphs/ });
+      expect(card).toHaveAttribute('aria-pressed', String(graphsEnabled === true));
+      fireEvent.click(card);
+      if (graphsEnabled === true) {
+        expect(mockSetValue.mock.calls).toEqual([
+          ['subagents', { ...mockSubagents, graphsEnabled: false }, { shouldDirty: true }],
+        ]);
+        expect(screen.queryByTestId('item-dialog')).not.toBeInTheDocument();
+      } else {
+        expect(screen.getByTestId('item-dialog')).toBeInTheDocument();
+        expect(mockSetValue).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  test('adding handoffs opens only their destination dialog without mutating the form', () => {
+    render(<ToolsMarketplaceDialog open onOpenChange={jest.fn()} agentId="a1" />);
+    fireEvent.click(screen.getByRole('button', { name: /com_ui_agent_handoffs/ }));
+    expect(screen.getByTestId('item-dialog')).toBeInTheDocument();
+    expect(mockSetValue).not.toHaveBeenCalled();
   });
 });

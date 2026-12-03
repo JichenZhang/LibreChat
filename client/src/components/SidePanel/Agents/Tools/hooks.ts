@@ -179,6 +179,8 @@ export function useAgentItems({
   const webSearchUserProvided = useWebSearchUserProvided();
   const builtinAuthMap = useBuiltinAuthMap();
 
+  const subagents = useWatch({ control, name: 'subagents' });
+  const edges = useWatch({ control, name: 'edges' });
   const toolsField = useWatch({ control, name: 'tools' });
   const skillsWatch = useWatch({ control, name: 'skills' });
   const tools = useMemo(() => (toolsField ?? []) as string[], [toolsField]);
@@ -235,6 +237,8 @@ export function useAgentItems({
     () =>
       deriveSelectedItems(
         {
+          subagents,
+          edges,
           execute_code: executeCode,
           web_search: webSearch,
           file_search: fileSearch,
@@ -248,8 +252,11 @@ export function useAgentItems({
         },
         catalog,
         agentActions,
+        agentsConfig?.capabilities ?? [],
       ),
     [
+      subagents,
+      edges,
       executeCode,
       webSearch,
       fileSearch,
@@ -262,6 +269,7 @@ export function useAgentItems({
       codeFiles,
       catalog,
       agentActions,
+      agentsConfig?.capabilities,
     ],
   );
 

@@ -1,5 +1,5 @@
 import { useRecoilValue } from 'recoil';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import { FileSources, QueryKeys, DynamicQueryKeys, dataService } from 'librechat-data-provider';
 import type { QueryObserverResult, UseQueryOptions } from '@tanstack/react-query';
 import type t from 'librechat-data-provider';
@@ -12,6 +12,27 @@ import {
 import { isEphemeralAgent } from '~/common';
 import store from '~/store';
 
+export function useFileCatalog(filter: t.FileCatalogFilter, enabled: boolean) {
+  const queriesEnabled = useRecoilValue(store.queriesEnabled);
+  return useInfiniteQuery(
+    [QueryKeys.fileCatalog, filter],
+    ({ pageParam, signal }) => dataService.getFileCatalog(filter, pageParam, signal),
+    {
+      enabled: enabled && queriesEnabled,
+      getNextPageParam: (page) => page.nextCursor ?? undefined,
+    },
+  );
+}
+
+export function useFileCatalogPreview(search: string, enabled: boolean) {
+  const queriesEnabled = useRecoilValue(store.queriesEnabled);
+  return useQuery(
+    [QueryKeys.fileCatalog, 'preview', search],
+    ({ signal }) => dataService.getFileCatalog({ search, view: 'all' }, undefined, signal),
+    { enabled: enabled && queriesEnabled },
+  );
+}
+
 export const useGetFiles = <TData = t.TFile[] | boolean>(
   config?: UseQueryOptions<t.TFile[], unknown, TData>,
 ): QueryObserverResult<TData, unknown> => {
@@ -23,6 +44,29 @@ export const useGetFiles = <TData = t.TFile[] | boolean>(
     ...config,
     enabled: (config?.enabled ?? true) === true && queriesEnabled,
   });
+};
+
+/**
+ * A short, server-sorted page of the user's files for surfaces that only show
+ * a handful of recent uploads (composer palette). Kept on a separate query key
+ * so it never replaces the full `QueryKeys.files` list used by the files panel.
+ */
+export const useGetRecentFiles = <TData = t.TFile[]>(
+  limit: number,
+  config?: UseQueryOptions<t.TFile[], unknown, TData>,
+): QueryObserverResult<TData, unknown> => {
+  const queriesEnabled = useRecoilValue<boolean>(store.queriesEnabled);
+  return useQuery<t.TFile[], unknown, TData>(
+    [QueryKeys.files, 'recent', limit],
+    () => dataService.getFiles({ limit }),
+    {
+      refetchOnWindowFocus: false,
+      refetchOnReconnect: false,
+      refetchOnMount: false,
+      ...config,
+      enabled: (config?.enabled ?? true) === true && queriesEnabled && limit > 0,
+    },
+  );
 };
 
 export const useGetAgentFiles = <TData = t.TFile[]>(

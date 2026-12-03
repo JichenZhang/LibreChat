@@ -3,26 +3,37 @@ const {
   reportLocatorTraversalFailure,
   isEnabled,
   GenerationJobManager,
+  handleQueuedCompactionRequest,
+  createBackgroundChildAbortGuard,
   TERMINAL_PUBLICATION_RECONNECT_ERROR,
   hasPersistableAbortContent,
+  announceStoppedReply,
+  resolveAbortedTurnPersistence,
   buildAbortedResponseMetadata,
   isPendingActionStale,
   toClientPendingAction,
   getGenerationElapsedMs,
+  isTemporaryGeneration,
+  getJoblessStatus,
   isHITLEnabled,
   captureAgentCheckpointGeneration,
   deleteAgentCheckpoint,
   attachAskUserQuestionAnswers,
   attachAskUserQuestionArgs,
   createMessageFilterPii,
+  createPrivateTextIngress,
+  isPrivateTextChatSubmission,
+  isPreDenialTextSubmission,
+  saveAbortedUserMessage,
   isAgentTriggerRequest,
   exemptAgentTriggerFromIpLimiter,
   captureScheduleFireContext,
-  exemptFromUserLimiter: exemptScheduleFromUserLimiter,
+  exemptTriggerFromUserLimiter,
   detectGenerationRetry,
   isConfirmedGenerationRetry,
   generationRetryProbeLimiter,
   generationRetryLimiter,
+  startSseKeepalive,
 } = require('@librechat/api');
 const { createSseStreamTelemetry } = require('@librechat/api/telemetry');
 const { logger } = require('@librechat/data-schemas');
@@ -31,9 +42,11 @@ const {
   checkBan,
   moderateText,
   requireJwtAuth,
+  requireTermsAcceptance,
   messageIpLimiter,
-  configMiddleware,
+  strictConfigMiddleware,
   messageUserLimiter,
+  loadStreamKeepaliveMs,
 } = require('~/server/middleware');
 const SteerController = require('~/server/controllers/agents/steer');
 const {
@@ -49,14 +62,27 @@ const {
   getServerGenerationProtocol,
   negotiateExistingGenerationProtocol,
 } = require('~/server/controllers/agents/protocol');
-const { getFiles, saveMessage } = require('~/models');
+const {
+  getFiles,
+  getMessages,
+  saveMessage,
+  saveConvo,
+  getPersistedPrivateTextId,
+  getPrivateMessageTexts,
+} = require('~/models');
 const {
   recordScheduleOutcome,
   beginScheduledStop,
   acknowledgeScheduledStopPersistence,
 } = require('~/server/services/Schedules');
 const responses = require('./responses');
+const {
+  reviewBackgroundResponse,
+  submitBackgroundResponseReview,
+  cancelOwnerBackgroundResponse,
+} = require('~/server/services/Responses');
 const management = require('./management');
+const conversations = require('./conversations');
 const skills = require('./skills');
 const openai = require('./openai');
 const { v1 } = require('./v1');
@@ -90,28 +116,15 @@ function sendGenerationJson(res, status, body, generationProtocolVersion) {
 }
 
 async function sendJoblessStatus(req, res, conversationId) {
-  // The default completeJob path deletes the job record immediately, so the
-  // jobless branch IS the common reload-after-terminal case — parked steers
-  // live under their own bounded-TTL key and authorize from their stored owner.
-  const requestedProtocolVersion = getRequestedGenerationProtocol(req);
-  const claimed = await GenerationJobManager.steering.claimDetailed(
+  const status = await getJoblessStatus(
+    GenerationJobManager,
     conversationId,
-    {
-      userId: req.user.id,
-      tenantId: req.user.tenantId,
-    },
-    requestedProtocolVersion,
+    req.user,
+    getRequestedGenerationProtocol(req),
+    getServerGenerationProtocol(),
   );
-  const generationProtocolVersion = Math.min(
-    requestedProtocolVersion,
-    claimed.steers.length > 0 ? claimed.generationProtocolVersion : getServerGenerationProtocol(),
-  );
-  res.set(GENERATION_PROTOCOL_HEADER, String(generationProtocolVersion));
-  return res.json({
-    active: false,
-    generationProtocolVersion,
-    ...(claimed.steers.length > 0 && { unrecoveredSteers: claimed.steers }),
-  });
+  res.set(GENERATION_PROTOCOL_HEADER, String(status.generationProtocolVersion));
+  return res.json(status);
 }
 
 const router = express.Router();
@@ -131,6 +144,7 @@ router.use('/v1/responses', responses);
  */
 router.use('/v1/agents', management);
 router.use('/v1/skills', skills);
+router.use('/v1/conversations', conversations);
 
 /**
  * OpenAI-compatible API routes (API key authentication handled in route file)
@@ -146,8 +160,38 @@ router.use((req, _res, next) => {
   captureScheduleFireContext(req);
   next();
 });
+// Denials may persist submitted text on chat control routes too. Load policy before
+// any such denial; transformation remains limited to fresh interactive turns.
+const privateTextIngress = createPrivateTextIngress({
+  getFilters: (req) => req.config?.filters,
+  getLegacyPii: (req) => req.config?.messageFilter?.pii,
+  getKey: () => process.env.CREDS_KEY ?? '',
+});
+const chatConfigMiddleware = strictConfigMiddleware;
+router.use(
+  '/chat',
+  unless((req) => !isPreDenialTextSubmission(req), strictConfigMiddleware),
+  unless((req) => !isPrivateTextChatSubmission(req), privateTextIngress),
+);
 router.use(checkBan);
 router.use(uaParser);
+router.get('/responses/:id/review', requireTermsAcceptance, reviewBackgroundResponse);
+router.post(
+  '/responses/:id/review',
+  requireTermsAcceptance,
+  chatConfigMiddleware,
+  ...(isEnabled(LIMIT_MESSAGE_IP) ? [messageIpLimiter] : []),
+  ...(isEnabled(LIMIT_MESSAGE_USER) ? [messageUserLimiter] : []),
+  submitBackgroundResponseReview,
+);
+router.post(
+  '/responses/:id/cancel',
+  requireTermsAcceptance,
+  chatConfigMiddleware,
+  ...(isEnabled(LIMIT_MESSAGE_IP) ? [messageIpLimiter] : []),
+  ...(isEnabled(LIMIT_MESSAGE_USER) ? [messageUserLimiter] : []),
+  cancelOwnerBackgroundResponse,
+);
 
 /**
  * Stream endpoints - mounted before chatRouter to bypass rate limiters
@@ -260,6 +304,9 @@ router.get('/chat/stream/:streamId', async (req, res) => {
   res.setHeader(GENERATION_PROTOCOL_HEADER, String(generationProtocolVersion));
   res.flushHeaders();
   streamTelemetry.recordHeadersFlushed();
+  /** Started only for an authorized attachment, and never awaited: the keepalive runs at
+   * the default interval until the narrow config read resolves. */
+  startSseKeepalive(res, loadStreamKeepaliveMs(req));
 
   logger.debug(`[AgentStream] Client subscribed to ${streamId}, resume: ${isResume}`);
 
@@ -307,7 +354,7 @@ router.get('/chat/stream/:streamId', async (req, res) => {
     res.end();
   };
 
-  const onError = (error) => {
+  const onError = (error, conversation) => {
     if (!res.writableEnded) {
       streamTelemetry.recordErrorEventEmitted();
       if (error === TERMINAL_PUBLICATION_RECONNECT_ERROR) {
@@ -318,7 +365,7 @@ router.get('/chat/stream/:streamId', async (req, res) => {
         res.destroy();
         return;
       }
-      writeEvent({ error, generationProtocolVersion }, { eventName: 'error' });
+      writeEvent({ error, generationProtocolVersion, conversation }, { eventName: 'error' });
       res.end();
     }
   };
@@ -441,7 +488,7 @@ router.get('/chat/active', async (req, res) => {
  * @access Private
  * @returns { active, streamId, status, aggregatedContent, createdAt, resumeState }
  */
-router.get('/chat/status/:conversationId', async (req, res) => {
+router.get('/chat/status/:conversationId', chatConfigMiddleware, async (req, res) => {
   const { conversationId } = req.params;
   const requestProtocolVersion = negotiateRequestGenerationProtocol(req);
 
@@ -542,6 +589,7 @@ router.get('/chat/status/:conversationId', async (req, res) => {
 
   res.json({
     active: isActive,
+    terminalOutcome: GenerationJobManager.getJobTerminalOutcome(job),
     generationProtocolVersion,
     ...(unrecoveredSteers && { unrecoveredSteers }),
     streamId: conversationId,
@@ -549,6 +597,7 @@ router.get('/chat/status/:conversationId', async (req, res) => {
     aggregatedContent: resumeState?.aggregatedContent ?? [],
     createdAt: job.createdAt,
     elapsedMs: getGenerationElapsedMs(job),
+    isTemporary: isTemporaryGeneration(req, job.metadata),
     resumeState,
     // Surface the live pending approval so a client rebuilding from /chat/status
     // (reload / cross-replica) has the action id + payload to render and submit
@@ -567,7 +616,13 @@ router.get('/chat/status/:conversationId', async (req, res) => {
  * @access Private
  * @description Mounted before chatRouter to bypass buildEndpointOption middleware
  */
-router.post('/chat/abort', configMiddleware, async (req, res, next) => {
+router.post(
+  '/chat/abort',
+  createBackgroundChildAbortGuard({
+    getJob: (streamId) => GenerationJobManager.getJob(streamId),
+  }),
+);
+router.post('/chat/abort', chatConfigMiddleware, async (req, res, next) => {
   logger.debug(`[AgentStream] ========== ABORT ENDPOINT HIT ==========`);
   logger.debug(`[AgentStream] Method: ${req.method}, Path: ${req.path}`);
 
@@ -764,13 +819,24 @@ router.post('/chat/abort', configMiddleware, async (req, res, next) => {
            * its parent and the preliminary-parent fence correctly rejects it. */
           const shouldPersistAbortedTurn =
             hasPersistableAbortContent(content) || jobData?.createdEventEmitted === true;
+          /** The stopped turn's persistence plan (which rows to write, and
+           *  whether the normal FINAL must be withheld for a reconciliation
+           *  frame instead) comes from @librechat/api, decided from the
+           *  compaction anchor this route reads. */
+          const abortPersistencePlan = await resolveAbortedTurnPersistence(
+            jobData,
+            shouldPersistAbortedTurn,
+            { userId: req?.user?.id, getMessages },
+          );
+          persistenceErrors.push(...abortPersistencePlan.persistenceErrors);
 
           if (
             jobData?.userMessage?.messageId &&
             jobData?.responseMessageId &&
-            shouldPersistAbortedTurn
+            abortPersistencePlan.writeResponseRow
           ) {
             const messageContext = {
+              messageHistoryRevision: jobData?.messageHistoryRevision,
               userId: req?.user?.id,
               // Source from the job: the stop request does not carry the
               // original temporary-chat flag.
@@ -798,7 +864,7 @@ router.post('/chat/abort', configMiddleware, async (req, res, next) => {
               endpoint: jobData.endpoint,
               iconURL: jobData.iconURL,
               model: jobData.model,
-              unfinished: true,
+              unfinished: abortPersistencePlan.responseUnfinished,
               error: false,
               isCreatedByUser: false,
               ...(Array.isArray(jobData.userSubmittedPaths) &&
@@ -827,26 +893,60 @@ router.post('/chat/abort', configMiddleware, async (req, res, next) => {
              * with neither row stored. Both writes are idempotent upserts;
              * await the user prerequisite first, but still attempt the child
              * write and checkpoint cleanup so every independently useful
-             * operation gets a chance to succeed. */
-            try {
-              const persistedRequest = await saveMessage(messageContext, requestMessage, {
-                context: 'api/server/routes/agents/index.js - abort user prerequisite',
-              });
-              if (!persistedRequest) {
-                throw new Error('Abort user prerequisite was not persisted');
+             * operation gets a chance to succeed. A compaction skips the
+             * prerequisite: its anchor is the persisted leaf itself. */
+            let persistedRequestId;
+            if (abortPersistencePlan.writeUserRow) {
+              try {
+                const persistedRequest = await saveAbortedUserMessage(
+                  { saveMessage, getPersistedPrivateTextId, getPrivateMessageTexts },
+                  messageContext,
+                  requestMessage,
+                  { context: 'api/server/routes/agents/index.js - abort user prerequisite' },
+                  req.user?.tenantId,
+                  pendingAbortResult.finalEvent,
+                );
+                if (!persistedRequest) {
+                  throw new Error('Abort user prerequisite was not persisted');
+                }
+                persistedRequestId = persistedRequest._id;
+              } catch (error) {
+                persistenceErrors.push(error);
               }
-            } catch (error) {
-              persistenceErrors.push(error);
             }
 
             try {
               const persistedResponse = await saveMessage(messageContext, responseMessage, {
                 context: 'api/server/routes/agents/index.js - abort endpoint',
+                requireParent: abortPersistencePlan.requireParent,
               });
               if (!persistedResponse) {
                 throw new Error('Abort response was not persisted');
               }
               logger.debug(`[AgentStream] Saved partial response for: ${jobStreamId}`);
+              /* When Stop wins the terminal claim the request controller returns before its
+                 own stamp, so this is the only place a stopped turn's reply reaches the
+                 unseen-reply indicator.
+                 The two rows this barrier just wrote are handed over directly: without them
+                 the conversation write reloads the entire message list to rebuild `messages`,
+                 and that serial read sits between Stop and the FINAL event. */
+              await announceStoppedReply(
+                { saveConvo },
+                {
+                  ctx: messageContext,
+                  conversationId: jobData.conversationId,
+                  endpoint: jobData.endpoint,
+                  model: jobData.model,
+                  reply: {
+                    messageId: persistedResponse.messageId,
+                    content,
+                    attachments: responseMessage.attachments,
+                  },
+                  finalEvent: pendingAbortResult.finalEvent,
+                  appendMessageIds: [persistedRequestId, persistedResponse._id],
+                  context: 'api/server/routes/agents/index.js - abort reply stamp',
+                },
+              );
             } catch (error) {
               persistenceErrors.push(error);
             }
@@ -1052,8 +1152,22 @@ if (isEnabled(LIMIT_MESSAGE_USER)) {
   steerLimiters.push(messageUserLimiter);
 }
 router.post(
+  '/chat/compact',
+  chatConfigMiddleware,
+  requireTermsAcceptance,
+  ...steerLimiters,
+  (req, res) =>
+    handleQueuedCompactionRequest(
+      req,
+      res,
+      GenerationJobManager.getJobStore(),
+      SteerController.createAgentAccessCheck(req),
+    ),
+);
+
+router.post(
   '/chat/steer',
-  configMiddleware,
+  chatConfigMiddleware,
   ...steerLimiters,
   createMessageFilterPii({
     onTraversalFailure: reportLocatorTraversalFailure,
@@ -1074,7 +1188,7 @@ router.post(
  */
 router.post(
   '/chat/steer/deliver',
-  configMiddleware,
+  chatConfigMiddleware,
   ...steerLimiters,
   createMessageFilterPii({
     onTraversalFailure: reportLocatorTraversalFailure,
@@ -1094,7 +1208,7 @@ router.post(
  */
 router.post(
   '/chat/steer/cancel',
-  configMiddleware,
+  chatConfigMiddleware,
   ...steerLimiters,
   SteerController.SteerCancelController,
 );
@@ -1107,14 +1221,14 @@ router.post(
  */
 router.post(
   '/chat/steer/arm',
-  configMiddleware,
+  chatConfigMiddleware,
   ...steerLimiters,
   SteerController.SteerArmController,
 );
 
 router.post(
   '/chat/queued-turns',
-  configMiddleware,
+  chatConfigMiddleware,
   ...steerLimiters,
   createMessageFilterPii({
     onTraversalFailure: reportLocatorTraversalFailure,
@@ -1126,8 +1240,8 @@ router.post(
   AgentQueuedTurnEnqueueController,
 );
 router.post(
-  '/chat/queued-turns/v2',
-  configMiddleware,
+  ['/chat/queued-turns/v2', '/chat/queued-turns/v3'],
+  chatConfigMiddleware,
   ...steerLimiters,
   createMessageFilterPii({
     onTraversalFailure: reportLocatorTraversalFailure,
@@ -1140,10 +1254,10 @@ router.post(
 );
 /** Synchronizing durable queue state is read-only and polled while work is
  * pending. It must not consume the model-submission admission budget. */
-router.get('/chat/queued-turns', configMiddleware, AgentQueuedTurnListController);
+router.get('/chat/queued-turns', chatConfigMiddleware, AgentQueuedTurnListController);
 router.delete(
   '/chat/queued-turns/:queuedTurnId',
-  configMiddleware,
+  chatConfigMiddleware,
   ...steerLimiters,
   AgentQueuedTurnCancelController,
 );
@@ -1153,18 +1267,18 @@ router.use('/', v1);
 const chatRouter = express.Router();
 const useMessageIpLimiter = isEnabled(LIMIT_MESSAGE_IP);
 const useMessageUserLimiter = isEnabled(LIMIT_MESSAGE_USER);
-chatRouter.use(configMiddleware);
+chatRouter.use(chatConfigMiddleware);
 if (useMessageIpLimiter || useMessageUserLimiter) {
   chatRouter.use(
     unless(
-      (req) => exemptAgentTriggerFromIpLimiter(req) || exemptScheduleFromUserLimiter(req),
+      (req) => exemptAgentTriggerFromIpLimiter(req) || exemptTriggerFromUserLimiter(req),
       generationRetryProbeLimiter,
     ),
   );
   chatRouter.use(detectGenerationRetry);
   chatRouter.use(
     unless(
-      (req) => exemptAgentTriggerFromIpLimiter(req) || exemptScheduleFromUserLimiter(req),
+      (req) => exemptAgentTriggerFromIpLimiter(req) || exemptTriggerFromUserLimiter(req),
       generationRetryLimiter,
     ),
   );
@@ -1177,7 +1291,7 @@ if (useMessageIpLimiter) {
 if (useMessageUserLimiter) {
   chatRouter.use(
     unless(
-      (req) => exemptScheduleFromUserLimiter(req) || isConfirmedGenerationRetry(req),
+      (req) => exemptTriggerFromUserLimiter(req) || isConfirmedGenerationRetry(req),
       messageUserLimiter,
     ),
   );

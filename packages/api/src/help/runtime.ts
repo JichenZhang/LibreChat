@@ -5,6 +5,7 @@ import { tool } from '@librechat/agents/langchain/tools';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { HELP_PACKAGE_MAX_BYTES, HELP_SUBMIT_TOOL } from 'librechat-data-provider';
 import type {
+  Agents,
   HelpApprovedExport,
   HelpSourceSelection,
   HelpEvidence,
@@ -18,7 +19,6 @@ import type { HelpDependencies } from './attachments';
 import type { ServerRequest } from '~/types/http';
 import type { Config } from './context';
 import { captureHelpSelection, hash, messageEvidence, resolveGardenHelpConfig } from './context';
-import { buildToolApprovalPayload } from '~/agents/hitl/policy';
 import { readHelpKnowledge } from './workspace';
 
 export { captureHelpContext, messageEvidence, resolveGardenHelpConfig } from './context';
@@ -355,10 +355,19 @@ export async function createGardenHelpRuntime(
   const pause = (proposed: HelpSeal, callId: string) =>
     interrupt({
       type: 'garden_help_copy',
-      approval: buildToolApprovalPayload(
-        [{ name: HELP_SUBMIT_TOOL, tool_call_id: callId, arguments: { ...proposed } }],
-        { [HELP_SUBMIT_TOOL]: ['approve', 'reject'] },
-      ),
+      approval: {
+        type: 'tool_approval',
+        action_requests: [
+          { name: HELP_SUBMIT_TOOL, tool_call_id: callId, arguments: { ...proposed } },
+        ],
+        review_configs: [
+          {
+            action_name: HELP_SUBMIT_TOOL,
+            tool_call_id: callId,
+            allowed_decisions: ['approve', 'reject'],
+          },
+        ],
+      } satisfies Agents.ToolApprovalInterruptPayload,
     }) as Record<string, { type?: string; gardenHelp?: HelpApprovedExport }>;
   const finish = async (
     resolution: { type?: string; gardenHelp?: HelpApprovedExport } | undefined,

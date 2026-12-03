@@ -1546,6 +1546,8 @@ describe('moving a sealed conversation code-environment decision', () => {
 
   function setup({
     movesEnabled = true,
+    checkoutEnabled = false,
+    additionalEnabled = false,
     allowAttachDetach = true,
     stored = {
       conversationId: 'conversation-1',
@@ -1557,6 +1559,8 @@ describe('moving a sealed conversation code-environment decision', () => {
     fetchImpl = jest.fn().mockImplementation(async () => workerStatusResponse()),
   }: {
     movesEnabled?: boolean;
+    checkoutEnabled?: boolean;
+    additionalEnabled?: boolean;
     allowAttachDetach?: boolean;
     stored?: StoredDecision;
     job?: CodeEnvironmentGenerationJob;
@@ -1607,7 +1611,17 @@ describe('moving a sealed conversation code-environment decision', () => {
         endpoints: {
           [EModelEndpoint.agents]: {
             statefulCodeSessions: {
-              environments: [controlPlane],
+              environments: [
+                {
+                  ...controlPlane,
+                  configSchema: {
+                    workspaces: {
+                      allowCheckoutSelection: checkoutEnabled,
+                      allowAdditionalWorkspaces: additionalEnabled,
+                    },
+                  },
+                },
+              ],
               conversationMoves: { enabled: movesEnabled, allowAttachDetach },
             },
           },
@@ -1672,6 +1686,89 @@ describe('moving a sealed conversation code-environment decision', () => {
       fetchImpl,
     };
   }
+
+  test.each([
+    { enabled: true, advertised: true, status: 200 },
+    { enabled: true, advertised: false, status: 409 },
+    { enabled: false, advertised: true, status: 409 },
+  ])(
+    'validates secondary roots on the selected worker: %j',
+    async ({ enabled, advertised, status }) => {
+      const { move, replaceDecision, fetchImpl } = setup({
+        additionalEnabled: enabled,
+        stored: {
+          conversationId: 'conversation-1',
+          codeEnvironmentMode: 'attached',
+          codeWorkspaces: [vm],
+        },
+        fetchImpl: jest.fn(async () =>
+          workerStatusResponse({
+            workspaces: [{ id: vm.workspaceId }, ...(advertised ? [{ id: 'second' }] : [])],
+          }),
+        ),
+      });
+      const to = [{ ...vm, additionalWorkspaceIds: ['second'] }];
+      const res = await move({ from: [vm], to });
+      expect(res.statusCode).toBe(status);
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+      if (status === 200) {
+        expect(replaceDecision).toHaveBeenCalledWith(
+          expect.objectContaining({ codeWorkspaces: to }),
+        );
+      } else {
+        expect(replaceDecision).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  test('lets the owner detach a missing root while other saved roots are missing', async () => {
+    const from = [{ ...vm, additionalWorkspaceIds: ['missing-a', 'missing-b'] }];
+    const to = [{ ...vm, additionalWorkspaceIds: ['missing-b'] }];
+    const { move, replaceDecision } = setup({
+      additionalEnabled: true,
+      stored: {
+        conversationId: 'conversation-1',
+        codeEnvironmentMode: 'attached',
+        codeWorkspaces: from,
+      },
+    });
+
+    expect((await move({ from, to })).statusCode).toBe(200);
+    expect(replaceDecision).toHaveBeenCalledWith(expect.objectContaining({ codeWorkspaces: to }));
+  });
+
+  test.each([
+    { checkout: 'source', enabled: false, capable: true, accepted: false },
+    { checkout: 'isolated', enabled: true, capable: false, accepted: false },
+    { checkout: 'isolated', enabled: false, capable: true, accepted: false },
+    { checkout: 'source', enabled: true, capable: false, accepted: true },
+    { checkout: 'isolated', enabled: true, capable: true, accepted: true },
+  ] as const)(
+    'validates checkout before persisting a move: %j',
+    async ({ checkout, enabled, capable, accepted }) => {
+      const { move, replaceDecision } = setup({
+        checkoutEnabled: enabled,
+        fetchImpl: jest.fn(async () =>
+          workerStatusResponse({
+            workspaces: [
+              { id: vm.workspaceId, ...(capable ? { workspaceInstances: ['git_worktree'] } : {}) },
+            ],
+          }),
+        ),
+      });
+      const to = [{ ...vm, checkout }];
+      const res = await move({ from: [mac], to });
+      expect(res.statusCode).toBe(accepted ? 200 : 409);
+      if (accepted) {
+        expect(replaceDecision).toHaveBeenCalledWith(
+          expect.objectContaining({ codeWorkspaces: to }),
+        );
+      } else {
+        expect(res.body).toEqual(expect.objectContaining({ reason: 'unsupported' }));
+        expect(replaceDecision).not.toHaveBeenCalled();
+      }
+    },
+  );
 
   test('moves a sealed decision onto a workspace the new machine registers', async () => {
     const { move, conversations, fetchImpl } = setup();

@@ -131,6 +131,8 @@ export type PartMetadata = {
   /** Host-resolved execution identity for a saved subagent invocation. */
   subagentIdentity?: SubagentIdentity;
   progress?: number;
+  /** The Responses run handed this call to its client, rather than a server executor. */
+  clientToolCall?: true;
   asset_pointer?: string;
   status?: string;
   action?: boolean;
@@ -180,6 +182,13 @@ export type PartMetadata = {
    */
   backgrounded?: boolean;
   /**
+   * Stamped by the server when the run step completes, and only when the call
+   * resolved to the attached-workspace `bash_tool` instance. The sandbox tool
+   * shares that name, so this is the only trustworthy sign that the output
+   * ends in an exit-status trailer; it is never derived from output text.
+   */
+  executor?: 'attached_workspace';
+  /**
    * Content index this part occupied while its run streamed. The aggregator
    * writes parts at provider-source indexes, so the streamed array is sparse;
    * persistence compacts it and every part after a hole shifts down. The
@@ -219,6 +228,8 @@ export type SummaryContentPart = {
   /** Set when the user compacted the context manually rather than the
    *  automatic detour firing on context pressure. */
   initiatedBy?: 'user';
+  /** This compaction is part of an ordinary assistant reply. */
+  inline?: true;
   summaryVersion?: number;
   model?: string;
   provider?: string;
@@ -324,6 +335,30 @@ export type TMessageContentParts =
   | (Agents.MessageContentVideoUrl & ContentMetadata)
   | (Agents.MessageContentInputAudio & ContentMetadata);
 
+/** The content part type of an `ask_user_question` pause, which `ContentTypes` does not list. */
+export const ASK_USER_QUESTION = 'ask_user_question' as const;
+
+/** The pending question an `ask_user_question` pause shows inline with the message content. */
+export type AskUserQuestionData = {
+  actionId: string;
+  question: Agents.AskUserQuestionRequest;
+  questions?: Agents.AskUserQuestionBatchItem[];
+  /** The ask tool call that raised the pause, when the server reported it. */
+  tool_call_id?: string;
+};
+
+/**
+ * Client-written content part for an `ask_user_question` pause. It rides in the content array
+ * under a type outside `ContentTypes`, so it occupies a slot like any other part.
+ */
+export type AskUserQuestionContentPart = ContentMetadata & {
+  type: typeof ASK_USER_QUESTION;
+  [ASK_USER_QUESTION]: AskUserQuestionData;
+};
+
+/** Content carried by a message, including client-written pause parts. */
+export type StoredContentPart = TMessageContentParts | AskUserQuestionContentPart;
+
 export type StreamContentData = TMessageContentParts & {
   /** The index of the current content part */
   index: number;
@@ -338,6 +373,3 @@ export type TContentData = StreamContentData & {
   thread_id: string;
   stream?: boolean;
 };
-
-export const hostImageIdSuffix = '_host_copy';
-export const hostImageNamePrefix = 'host_copy_';

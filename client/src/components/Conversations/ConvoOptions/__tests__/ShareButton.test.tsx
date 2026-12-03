@@ -1,5 +1,6 @@
 import React from 'react';
 import { RecoilRoot } from 'recoil';
+import { Button as MockButton } from '@librechat/client';
 import { fireEvent, render, screen } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import '@testing-library/jest-dom';
@@ -22,6 +23,12 @@ const mockGetMessagesByConvoId = jest.fn();
 const mockGetMessageById = jest.fn();
 let mockResolveTargetMessageId: (() => Promise<string>) | undefined;
 let mockLatestMessageId: string | null = 'message-1';
+let mockStartupConfig: {
+  sharedLinksSnapshotFilesEnabled: boolean;
+  interface?: { sharedLinks?: { qrCode?: boolean } | boolean };
+} = {
+  sharedLinksSnapshotFilesEnabled: true,
+};
 
 jest.mock('librechat-data-provider', () => {
   const actual = jest.requireActual('librechat-data-provider');
@@ -40,7 +47,9 @@ jest.mock('librechat-data-provider/react-query', () => ({
 }));
 
 jest.mock('~/data-provider', () => ({
-  useGetStartupConfig: () => ({ data: { sharedLinksSnapshotFilesEnabled: true } }),
+  useGetStartupConfig: () => ({ data: mockStartupConfig }),
+  fetchConversationMessages: jest.requireActual('~/data-provider/Messages/queries')
+    .fetchConversationMessages,
 }));
 
 jest.mock('~/hooks/Messages/useLatestMessage', () => ({
@@ -63,27 +72,32 @@ jest.mock('../SharedLinkButton', () => ({
   default: ({
     showQR,
     setShowQR,
+    qrCodeEnabled,
     snapshotFiles,
     targetMessageId,
     resolveTargetMessageId,
   }: {
     showQR: boolean;
     setShowQR: (show: boolean) => void;
+    qrCodeEnabled: boolean;
     snapshotFiles?: boolean;
     targetMessageId?: string;
     resolveTargetMessageId?: () => Promise<string>;
   }) => {
     mockResolveTargetMessageId = resolveTargetMessageId;
     return (
-      <button
-        type="button"
-        data-testid="share-actions"
-        data-snapshot-files={String(snapshotFiles)}
-        data-target-message-id={String(targetMessageId)}
-        onClick={() => setShowQR(!showQR)}
-      >
-        {showQR ? 'com_ui_hide_qr' : 'com_ui_show_qr'}
-      </button>
+      <>
+        <span
+          data-testid="share-actions"
+          data-snapshot-files={String(snapshotFiles)}
+          data-target-message-id={String(targetMessageId)}
+        />
+        {qrCodeEnabled && (
+          <MockButton type="button" data-testid="qr-code-toggle" onClick={() => setShowQR(!showQR)}>
+            {showQR ? 'com_ui_hide_qr' : 'com_ui_show_qr'}
+          </MockButton>
+        )}
+      </>
     );
   },
 }));
@@ -126,6 +140,7 @@ describe('ShareButton', () => {
     mockGetMessageById.mockReset();
     mockLatestMessageId = 'message-1';
     mockResolveTargetMessageId = undefined;
+    mockStartupConfig = { sharedLinksSnapshotFilesEnabled: true };
   });
 
   it('centers the active QR code and keeps details behind inline info controls', () => {
@@ -137,21 +152,36 @@ describe('ShareButton', () => {
     expect(screen.getByLabelText(/com_ui_share_files_description/)).toBeInTheDocument();
     const sharedLinkInput = screen.getByTestId('shared-link-url') as HTMLInputElement;
     expect(sharedLinkInput.value).toContain('/share/share-1');
-    expect(sharedLinkInput).toHaveClass('text-right');
-    expect(sharedLinkInput).toHaveAttribute('dir', 'ltr');
+    expect(sharedLinkInput).toHaveClass('text-end');
+    expect(sharedLinkInput.closest('[dir="ltr"]')).not.toBeNull();
     expect(screen.getByRole('button', { name: 'com_ui_copy_link' })).toBeInTheDocument();
     expect(screen.getByRole('switch', { name: 'com_ui_share_files' })).toBeChecked();
     expect(document.querySelector('svg[width="200"]')).toBeInTheDocument();
   });
 
-  it('lets the action bar hide and restore the QR code', () => {
+  it('lets the action bar hide and restore the QR code when explicitly enabled', () => {
+    mockStartupConfig.interface = { sharedLinks: { qrCode: true } };
     renderShareButton();
 
-    fireEvent.click(screen.getByTestId('share-actions'));
+    fireEvent.click(screen.getByTestId('qr-code-toggle'));
     expect(document.querySelector('svg[width="200"]')).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByTestId('share-actions'));
+    fireEvent.click(screen.getByTestId('qr-code-toggle'));
     expect(document.querySelector('svg[width="200"]')).toBeInTheDocument();
+  });
+
+  it('hides the QR code and its action when QR sharing is disabled', () => {
+    mockStartupConfig = {
+      sharedLinksSnapshotFilesEnabled: true,
+      interface: { sharedLinks: { qrCode: false } },
+    };
+
+    renderShareButton();
+
+    expect(screen.getByTestId('share-actions')).toBeInTheDocument();
+    expect(screen.queryByTestId('qr-code-toggle')).not.toBeInTheDocument();
+    expect(document.querySelector('svg[width="200"]')).not.toBeInTheDocument();
+    expect(screen.getByTestId('shared-link-url')).toBeInTheDocument();
   });
 
   it('copies the shared URL through the reusable copy control', () => {
@@ -249,7 +279,9 @@ describe('ShareButton', () => {
     renderShareButton();
 
     await expect(mockResolveTargetMessageId?.()).resolves.toBe('persisted-message');
-    expect(mockGetMessagesByConvoId).toHaveBeenCalledWith(ACTIVE_CONVERSATION_ID);
+    expect(mockGetMessagesByConvoId).toHaveBeenCalledWith(ACTIVE_CONVERSATION_ID, {
+      toolPreviews: true,
+    });
     expect(mockGetMessageById).toHaveBeenCalledWith(ACTIVE_CONVERSATION_ID, 'persisted-message');
   });
 
@@ -261,7 +293,9 @@ describe('ShareButton', () => {
     await expect(mockResolveTargetMessageId?.()).rejects.toMatchObject({
       code: 'NO_MESSAGES',
     });
-    expect(mockGetMessagesByConvoId).toHaveBeenCalledWith(ACTIVE_CONVERSATION_ID);
+    expect(mockGetMessagesByConvoId).toHaveBeenCalledWith(ACTIVE_CONVERSATION_ID, {
+      toolPreviews: true,
+    });
     expect(mockGetMessageById).not.toHaveBeenCalled();
   });
 

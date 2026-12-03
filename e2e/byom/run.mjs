@@ -12,6 +12,7 @@ import { createLifecycle } from './lifecycle.mjs';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const require = createRequire(path.join(root, 'api/package.json'));
 const codeRoot = process.env.BYOM_CODE_REPO;
+const workspaceAttachments = process.env.BYOM_WORKSPACE_ATTACHMENTS === 'true';
 const workspaceTransitions = process.env.BYOM_WORKSPACE_TRANSITIONS === 'true';
 if (!codeRoot)
   throw new Error('Set BYOM_CODE_REPO to a built LibreChat-AI/code-interpreter checkout.');
@@ -158,13 +159,14 @@ try {
     cache: true,
     endpoints: {
       agents: {
-        capabilities: ['tools', 'execute_code', 'stateful_code_sessions'],
+        capabilities: ['tools', 'execute_code', 'stateful_code_sessions', 'subagents'],
         /** BYOM supplies the safe Ask baseline. The endpoint bypass permits a
          * per-turn Accept edits selection without weakening command approvals. */
         toolApproval: { enabled: true, mode: 'bypass' },
         statefulCodeSessions: {
           allowedEnvironments: ['conversation'],
-          ...(workspaceTransitions && {
+          allowEnvironmentSelection: true,
+          ...((workspaceTransitions || workspaceAttachments) && {
             conversationMoves: { enabled: true, allowAttachDetach: true },
           }),
           principalWorkers: { enabled: true, maxPerUser: 2 },
@@ -177,6 +179,7 @@ try {
               owner: 'deployment',
               pairing: { allowPrincipalWorkers: true, tokenEnv: 'BYOM_ENROLLMENT_TOKEN' },
               configSchema: {
+                ...(workspaceAttachments && { workspaces: { allowAdditionalWorkspaces: true } }),
                 permissions: {
                   fileWrite: { allowed: ['ask', 'allow'], default: 'ask' },
                   commandExecution: { allowed: ['ask', 'allow'], default: 'ask' },
@@ -216,7 +219,7 @@ try {
     CODEAPI_JWT_KID: 'acceptance',
     CODEAPI_JWT_SINGLE_TENANT_ID: 'acceptance',
     BYOM_ENROLLMENT_TOKEN: adminToken,
-    ...(workspaceTransitions && { CODE_ENVIRONMENT_DECISION_VERSION: '1' }),
+    CODE_ENVIRONMENT_DECISION_VERSION: '1',
     /** Deliberately unusable: accidental default routing must fail, never hit production. */
     LIBRECHAT_CODE_BASEURL: `${appURL}/forbidden-default-codeapi`,
     LIBRECHAT_CODE_BASEURL_STATEFUL: codeURL,
@@ -247,7 +250,7 @@ try {
     appEnv,
     root,
   );
-  await ready(appURL, app);
+  await ready(`${appURL}/readyz`, app);
   await mkdir(path.join(runDir, 'workers'), { mode: 0o700 });
   console.log(
     `Native BYOM acceptance: ${appURL}; Code API ${codeURL}; Redis ${redisPort}; Mongo ${mongo.instanceInfo.port}`,
@@ -272,6 +275,7 @@ try {
             E2E_BASE_URL: appURL,
             BYOM_ACCEPTANCE_DIR: runDir,
             BYOM_CODE_CLI: cli,
+            BYOM_WORKSPACE_ATTACHMENTS: String(workspaceAttachments),
             BYOM_WORKSPACE_TRANSITIONS: String(workspaceTransitions),
             E2E_CHROMIUM_CHANNEL: process.env.E2E_CHROMIUM_CHANNEL ?? '',
             PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH ?? '',

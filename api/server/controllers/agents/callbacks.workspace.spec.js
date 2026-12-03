@@ -1,5 +1,6 @@
 const mongoose = require('mongoose');
 const { randomUUID } = require('node:crypto');
+const { isDeepStrictEqual } = require('node:util');
 const { MongoMemoryServer } = require('mongodb-memory-server');
 const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
 const { McpServer } = require('@modelcontextprotocol/sdk/server/mcp.js');
@@ -90,7 +91,11 @@ describe('Workspace export through native MCP and attachment completion', () => 
     await server.connect(serverTransport);
     await sdk.connect(clientTransport);
     manager = new MCPManager();
-    jest.spyOn(MCPServersRegistry, 'getInstance').mockReturnValue({});
+    jest.spyOn(MCPServersRegistry, 'getInstance').mockReturnValue({
+      isHiddenFromPrincipal: async () => false,
+      isAppServerConfig: async (name, config) =>
+        name === 'workspace-mcp' && isDeepStrictEqual(config, serverConfig),
+    });
     jest.spyOn(manager, 'getConnection').mockResolvedValue({
       client: sdk,
       timeout: 30000,

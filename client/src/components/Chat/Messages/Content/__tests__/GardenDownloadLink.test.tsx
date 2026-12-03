@@ -1,7 +1,11 @@
 import React, { useEffect, useRef } from 'react';
 import axios from 'axios';
 import ReactMarkdown from 'react-markdown';
-import { RecoilRoot, useRecoilValue } from 'recoil';
+import { RecoilRoot } from 'recoil';
+import { useStreamedAttachments } from '@librechat/chat/react';
+import { IsolatedAtomStore } from 'test/harness';
+import { FilesHostProvider, appFilesHost } from '~/Providers/FilesHostContext';
+import '~/Providers/MessagePartsHostContext';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import {
@@ -60,7 +64,7 @@ const content = [
 
 function NativeReply({ live }: { live: boolean }) {
   const handler = useAttachmentHandler();
-  const attachments = useRecoilValue(store.messageAttachmentsMap);
+  const attachments = useStreamedAttachments('native-reply');
   const emitted = useRef(false);
   useEffect(() => {
     if (!live || emitted.current) return;
@@ -74,7 +78,7 @@ function NativeReply({ live }: { live: boolean }) {
     <ContentParts
       messageId="native-reply"
       content={content}
-      attachments={live ? attachments['native-reply'] : JSON.parse(JSON.stringify([attachment]))}
+      attachments={live ? attachments : JSON.parse(JSON.stringify([attachment]))}
       isCreatedByUser={false}
       isLast
       isSubmitting={false}
@@ -155,13 +159,17 @@ it.each(['markdown', 'native-live', 'native-reload'])(
       render(
         <QueryClientProvider client={queryClient}>
           <RecoilRoot initializeState={({ set }) => set(store.user, { id: 'u1' } as never)}>
-            {mode === 'markdown' ? (
-              <ReactMarkdown components={getMarkdownComponents()}>
-                {`[qa-note.docx](/api/files/download/u1/${fileId})`}
-              </ReactMarkdown>
-            ) : (
-              <NativeReply live={mode === 'native-live'} />
-            )}
+            <IsolatedAtomStore>
+              {mode === 'markdown' ? (
+                <ReactMarkdown components={getMarkdownComponents()}>
+                  {`[qa-note.docx](/api/files/download/u1/${fileId})`}
+                </ReactMarkdown>
+              ) : (
+                <FilesHostProvider host={appFilesHost}>
+                  <NativeReply live={mode === 'native-live'} />
+                </FilesHostProvider>
+              )}
+            </IsolatedAtomStore>
           </RecoilRoot>
         </QueryClientProvider>,
       );

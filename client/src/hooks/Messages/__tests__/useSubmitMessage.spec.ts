@@ -1,8 +1,10 @@
 import { act, renderHook } from '@testing-library/react';
 import { useRecoilValue, useSetRecoilState } from 'recoil';
+import type { TReasoningOverride } from 'librechat-data-provider';
 import { useChatContext, useChatFormContext, useAddedChatContext } from '~/Providers';
 import { useGetLatestMessage } from '~/hooks/Messages/useLatestMessage';
 import { useAuthContext } from '~/hooks/AuthContext';
+import { watchDraftDiscard } from '~/utils/drafts';
 import useSubmitMessage from '../useSubmitMessage';
 
 const mockSetActivePrompt = jest.fn();
@@ -13,6 +15,7 @@ jest.mock('recoil', () => ({
 }));
 
 jest.mock('librechat-data-provider', () => ({
+  ...jest.requireActual('librechat-data-provider'),
   replaceSpecialVars: jest.fn(({ text }) => text),
 }));
 
@@ -67,6 +70,24 @@ describe('useSubmitMessage', () => {
       getMessages,
       setMessages,
     });
+  });
+
+  it('invalidates Undo only when an accepted send consumes the composer', () => {
+    const discarded = jest.fn();
+    const unsubscribe = watchDraftDiscard(discarded);
+    try {
+      const { result } = renderHook(useSubmitMessage);
+      ask.mockReturnValueOnce(false).mockReturnValue(true);
+      act(() => {
+        result.current.submitMessage({ text: 'refused' });
+        result.current.submitMessage({ text: 'queued', overrideFiles: [] });
+      });
+      expect(discarded).not.toHaveBeenCalled();
+      act(() => result.current.submitMessage({ text: 'send this draft' }));
+      expect(discarded.mock.calls).toEqual([[0]]);
+    } finally {
+      unsubscribe();
+    }
   });
 
   it('propagates blocked submits so direct callers can preserve their text', () => {
@@ -165,5 +186,21 @@ describe('useSubmitMessage', () => {
         overrideRecoverySteerId: 'source-steer',
       }),
     );
+  });
+
+  it('forwards a queued reasoning override without resetting it on refusal', () => {
+    ask.mockReturnValue(false);
+    const { result } = renderHook(() => useSubmitMessage());
+    const override = { key: 'thinkingLevel', value: 'high' } as TReasoningOverride;
+
+    act(() => {
+      result.current.submitMessage({ text: 'queued thought', overrideReasoning: override });
+    });
+
+    expect(ask).toHaveBeenCalledWith(
+      { text: 'queued thought' },
+      expect.objectContaining({ overrideReasoning: override }),
+    );
+    expect(reset).not.toHaveBeenCalled();
   });
 });

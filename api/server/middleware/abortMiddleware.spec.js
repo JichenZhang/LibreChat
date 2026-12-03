@@ -26,19 +26,28 @@ jest.mock('@librechat/data-schemas', () => ({
 }));
 
 jest.mock('@librechat/api', () => ({
-  /** Real implementation: these tests exist to verify abort classification
-   *  itself, so mocking it would assert the mock rather than the behavior. */
+  /** Real implementations: these tests exist to verify abort classification and the
+   *  readable-reply gate themselves, so mocking them would assert the mock rather than the
+   *  behavior. */
   isAbortError: jest.requireActual('@librechat/api').isAbortError,
+  hasPersistableAbortContent: jest.requireActual('@librechat/api').hasPersistableAbortContent,
+  announceReply: jest.requireActual('@librechat/api').announceReply,
+  abortOwnedGeneration: jest.requireActual('@librechat/api').abortOwnedGeneration,
   countTokens: jest.fn().mockResolvedValue(100),
   isEnabled: jest.fn().mockReturnValue(false),
   sendEvent: jest.fn(),
   GenerationJobManager: {
+    getJob: jest.fn(),
     abortJob: jest.fn(),
   },
   recordCollectedUsage: mockRecordCollectedUsage,
   getTransactionsConfig: (...args) => mockGetTransactionsConfig(...args),
   sanitizeMessageForTransmit: jest.fn((msg) => msg),
   buildAbortedResponseMetadata: jest.fn().mockReturnValue(null),
+  /** The Assistants stop request is enrolled in the account barrier; its own tests cover that. */
+  withAssistantRun: jest.fn((controller) => controller),
+  /** The app's error handler, which answers a stop that failed. */
+  ErrorController: jest.requireActual('@librechat/api').ErrorController,
 }));
 
 jest.mock('librechat-data-provider', () => ({
@@ -64,6 +73,7 @@ const mockUpdateBalance = jest.fn().mockResolvedValue({});
 const mockBulkInsertTransactions = jest.fn().mockResolvedValue(undefined);
 jest.mock('~/models', () => ({
   saveMessage: jest.fn().mockResolvedValue(),
+  stampConvoLastResponse: jest.fn().mockResolvedValue(),
   getConvo: jest.fn().mockResolvedValue({ title: 'Test Chat' }),
   updateBalance: mockUpdateBalance,
   bulkInsertTransactions: mockBulkInsertTransactions,
@@ -77,9 +87,14 @@ jest.mock('./abortRun', () => ({
   abortRun: jest.fn(),
 }));
 
+const express = require('express');
+const request = require('supertest');
 const { logger } = require('@librechat/data-schemas');
+const { isAssistantsEndpoint } = require('librechat-data-provider');
 const { sendError } = require('~/server/middleware/error');
-const { GenerationJobManager } = require('@librechat/api');
+const { GenerationJobManager, ErrorController, isEnabled } = require('@librechat/api');
+const clearPendingReq = require('~/cache/clearPendingReq');
+const { abortRun } = require('./abortRun');
 const db = require('~/models');
 const { handleAbort, handleAbortError } = require('./abortMiddleware');
 
@@ -193,6 +208,86 @@ describe('abortMiddleware - handleAbort billing', () => {
     mockGetTransactionsConfig.mockReturnValue({ enabled: false });
     mockRecordCollectedUsage.mockResolvedValue({ input_tokens: 100, output_tokens: 50 });
     db.getConvo.mockResolvedValue({ title: 'Test Chat' });
+    GenerationJobManager.getJob.mockResolvedValue({
+      createdAt: 1,
+      metadata: { userId: 'user-123' },
+    });
+  });
+
+  it.each([
+    ['another user', { userId: 'user-456' }],
+    ['another tenant', { userId: 'user-123', tenantId: 'tenant-b' }],
+  ])('does not stop or persist a run owned by %s', async (_case, metadata) => {
+    GenerationJobManager.getJob.mockResolvedValue({ createdAt: 1, metadata });
+    const res = { ...buildRes(), status: jest.fn().mockReturnThis() };
+
+    await handleAbort()({ ...buildReq(), user: { id: 'user-123', tenantId: 'tenant-a' } }, res);
+
+    expect(GenerationJobManager.abortJob).not.toHaveBeenCalled();
+    expect(db.saveMessage).not.toHaveBeenCalled();
+    expect(res.status).toHaveBeenCalledWith(204);
+  });
+
+  it.each([null, undefined])(
+    'keeps read state unchanged when the abort save returns %s',
+    async (saved) => {
+      const conversation = {
+        title: 'Test Chat',
+        lastResponseAt: '2026-09-01T10:00:00.000Z',
+        lastSeenAt: '2026-09-01T10:01:00.000Z',
+      };
+      db.saveMessage.mockResolvedValueOnce(saved);
+      db.getConvo.mockResolvedValueOnce(conversation);
+      GenerationJobManager.abortJob.mockResolvedValue({
+        success: true,
+        jobData: buildJobData(),
+        content: [],
+        text: 'partial',
+        collectedUsage: [],
+      });
+      const res = buildRes();
+
+      await handleAbort()(buildReq(), res);
+
+      expect(db.stampConvoLastResponse).not.toHaveBeenCalled();
+      expect(JSON.parse(res.send.mock.calls[0][0]).conversation).toEqual(conversation);
+    },
+  );
+
+  it('announces a persisted stopped reply', async () => {
+    db.saveMessage.mockResolvedValueOnce({ messageId: 'msg-123' });
+    GenerationJobManager.abortJob.mockResolvedValue({
+      success: true,
+      jobData: buildJobData(),
+      content: [],
+      text: 'partial',
+      collectedUsage: [],
+    });
+    const res = buildRes();
+
+    await handleAbort()(buildReq(), res);
+
+    expect(db.stampConvoLastResponse).toHaveBeenCalledWith('user-123', 'convo-123', 'msg-123');
+    expect(JSON.parse(res.send.mock.calls[0][0]).final).toBe(true);
+  });
+
+  it('does not announce a stopped turn that produced nothing to read', async () => {
+    /* An interrupt before the model's first real token still persists the unfinished
+       assistant row; a dot raised for it names a reply the user can never open. */
+    db.saveMessage.mockResolvedValueOnce({ messageId: 'msg-empty' });
+    GenerationJobManager.abortJob.mockResolvedValue({
+      success: true,
+      jobData: buildJobData(),
+      content: [{ type: 'text', text: '   ' }],
+      text: '   ',
+      collectedUsage: [],
+    });
+    const res = buildRes();
+
+    await handleAbort()(buildReq(), res);
+
+    expect(db.stampConvoLastResponse).not.toHaveBeenCalled();
+    expect(JSON.parse(res.send.mock.calls[0][0]).final).toBe(true);
   });
 
   it('leaves billing to the run even when the stopped job collected usage', async () => {
@@ -271,5 +366,67 @@ describe('abortMiddleware - handleAbort billing', () => {
     expect(mockRecordCollectedUsage).not.toHaveBeenCalled();
     expect(mockSpendTokens).not.toHaveBeenCalled();
     expect(db.saveMessage).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('abortMiddleware - handleAbort failures', () => {
+  /** The stop route as the Assistants chat routers mount it, ahead of the app's error handler. */
+  const buildApp = () => {
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.user = { id: 'user-123' };
+      next();
+    });
+    app.post('/abort', handleAbort());
+    app.use(ErrorController);
+    return app;
+  };
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  it.each([
+    [
+      'the Assistants run cannot be read back',
+      () => {
+        isAssistantsEndpoint.mockReturnValueOnce(true);
+        abortRun.mockRejectedValueOnce(new Error('400 E2E run steps unavailable'));
+      },
+    ],
+    [
+      'the stopped reply cannot be saved',
+      () => {
+        GenerationJobManager.getJob.mockResolvedValueOnce({
+          createdAt: 1,
+          metadata: { userId: 'user-123' },
+        });
+        GenerationJobManager.abortJob.mockResolvedValueOnce({
+          success: true,
+          jobData: { conversationId: 'convo-123', responseMessageId: 'msg-123' },
+          content: [],
+          text: 'partial',
+          collectedUsage: [],
+        });
+        db.saveMessage.mockRejectedValueOnce(new Error('write conflict on convo-123'));
+      },
+    ],
+    [
+      'the pending request cannot be cleared',
+      () => {
+        isEnabled.mockReturnValueOnce(true);
+        clearPendingReq.mockRejectedValueOnce(new Error('cache unavailable'));
+      },
+    ],
+  ])('answers a stop that fails because %s, without the error text', async (_case, fail) => {
+    fail();
+
+    const response = await request(buildApp())
+      .post('/abort')
+      .send({ abortKey: 'convo-123:msg-123', endpoint: 'assistants' });
+
+    expect(response.status).toBe(500);
+    expect(response.text).toBe('An unknown error occurred.');
   });
 });

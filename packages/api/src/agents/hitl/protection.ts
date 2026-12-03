@@ -1,6 +1,7 @@
 import { isMemoryAgentEnabled, isMemoryEnabled } from '@librechat/data-schemas';
 import {
   Constants,
+  ErrorTypes,
   Permissions,
   EModelEndpoint,
   PermissionTypes,
@@ -54,6 +55,7 @@ import {
 import { getResumeAgentSnapshot, getResumeContentInspection } from './inspection';
 import { extractStoredMessageContent } from '~/protection/adapters/submissions';
 import { agentHasInlineMemoryTools, getMemoryAgentId } from '../memory';
+import { isValidInstructionsPromptLink } from '../instructions/linked';
 import { LIBRECHAT_CHECKPOINT_NAMESPACE_KEY } from '../checkpointer';
 import { AttachmentObjectNotFoundError } from '~/files/encode/utils';
 import { ASK_USER_QUESTION_TOOL_NAME } from './askUserQuestionTool';
@@ -62,6 +64,7 @@ import { applyCheckpointDelivery } from '../files/delivery';
 import { hasActiveFilePolicy } from '~/protection/files';
 import { parseSkillMarkdown } from '../../skills/parse';
 import { inspectContent } from '~/protection/runtime';
+import { getRunRefusal } from '~/stream/admission';
 import { isSkillPrimeMessage } from '../skills';
 
 const GENERIC_RESUME_ERROR = 'Resume failed';
@@ -546,12 +549,21 @@ function assertResumeToolContentAllowed(
   }
 }
 
+/**
+ * Projects a resume snapshot agent's definition fields for the content-policy
+ * scan. Excludes the stored inline `instructions` when the agent has a valid
+ * `instructionsPrompt` link — matching `initializeAgent`'s init-time content
+ * check, which excludes the same field for the same reason: a linked agent's
+ * stored inline text is dead, unused text, superseded by the resolved prompt
+ * at runtime, so it must not block a resume this scan gates.
+ */
 function projectResumeAgentDefinition(agent: ResumeSnapshotAgent): AgentContentInput {
+  const hasValidLink = isValidInstructionsPromptLink(agent.instructionsPrompt);
   return {
     name: agent.name,
     category: agent.category,
     description: agent.description,
-    instructions: agent.instructions,
+    instructions: hasValidLink ? undefined : agent.instructions,
     additional_instructions: agent.additional_instructions,
     conversation_starters: agent.conversation_starters,
     edges: agent.edges?.map((edge) => ({
@@ -771,16 +783,15 @@ async function assertResumeAgentContentAllowed({
     endpointOption,
     dependencies,
   );
-  const subagentsEnabled = new Set(appConfig?.endpoints?.[EModelEndpoint.agents]?.capabilities).has(
-    AgentCapabilities.subagents,
-  );
+  const capabilities = appConfig?.endpoints?.[EModelEndpoint.agents]?.capabilities ?? [];
   const agents = await getResumeAgentSnapshot({
     primaryAgent,
     additionalRoots,
     primaryModelParameters: endpointOption?.model_parameters,
-    subagentsEnabled,
+    capabilities,
     getAgent: async (filter) => (await dependencies.getAgent(filter)) ?? null,
     canAccessAgent: (agent) => dependencies.canAccessAgent(agent, user),
+    appConfig,
   });
   const memoryAgentDefinition = hasResumeAgentDefinitionProtection(appConfig)
     ? await getResumeMemoryAgentDefinition(appConfig, primaryAgent, dependencies)
@@ -1141,10 +1152,21 @@ export async function assertResumeRuntimeContentAllowed(
   return { resolvedFiles, checkpointFiles: applyCheckpointDelivery(checkpointFiles) };
 }
 
+/**
+ * What a reader is told when a paused turn could not be resumed. A resume its subscription's
+ * host refused, such as an approval given after the subscription was turned off or the run
+ * had ended, is told by its own code, which the client has words for: the refusal's message
+ * names a code meant for the run's record. That code is one fixed word, so it is told under a
+ * content policy too. Anything else is the error's own text, or the generic sentence where a
+ * content policy withholds text.
+ */
 export function getUserFacingResumeError(
   error: { readonly message?: string } | null | undefined,
   appConfig: ResumeProtectionConfig | undefined,
 ): string {
+  if (getRunRefusal(error) != null) {
+    return JSON.stringify({ type: ErrorTypes.SUBSCRIPTION_RUN_REFUSED });
+  }
   if (hasResumeContentProtection(appConfig)) {
     return GENERIC_RESUME_ERROR;
   }

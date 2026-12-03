@@ -8,18 +8,6 @@ jest.mock('~/hooks', () => ({
   useLocalize: () => (key: string) => key,
 }));
 
-jest.mock('@librechat/client', () => ({
-  Spinner: (props: React.ComponentProps<'span'>) => <span {...props} />,
-  TooltipAnchor: ({
-    children,
-    description: _description,
-    side: _side,
-    ...props
-  }: React.ComponentProps<'div'> & { description: string; side?: string }) => (
-    <div {...props}>{children}</div>
-  ),
-}));
-
 const connectedOAuthStatus = {
   connectionState: 'connected',
   requiresOAuth: true,
@@ -44,7 +32,9 @@ describe('MCPCardActions', () => {
     );
 
     const revokeButton = screen.getByRole('button', { name: 'com_ui_revoke' });
-    expect(revokeButton).toHaveClass('hover:text-text-secondary');
+    /** The control takes the shared row-action appearance, and the icon states its
+     *  own colour, so hovering the row cannot repaint a destructive action. */
+    expect(revokeButton).toHaveClass('hover:bg-surface-hover-alt', 'rounded-md');
     expect(revokeButton.querySelector('svg')).toHaveClass('text-text-destructive');
   });
 

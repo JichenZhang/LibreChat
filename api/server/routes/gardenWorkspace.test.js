@@ -14,10 +14,8 @@ jest.mock('@librechat/data-schemas', () => ({
   logger: { warn: jest.fn(), error: jest.fn(), debug: jest.fn() },
 }));
 jest.mock('@librechat/api', () => ({
+  ...jest.requireActual('@librechat/api'),
   resolveDownloadPath: (file) => file.filepath,
-  ...jest.requireActual('../../../packages/api/src/files/workspaceAttachment'),
-  ...jest.requireActual('../../../packages/api/src/files/workspaceCopy'),
-  AccessControlService: jest.fn(),
 }));
 jest.mock('~/server/services/Files/retention', () => ({
   getRetentionExpiry: jest.fn().mockResolvedValue({}),
@@ -27,7 +25,7 @@ jest.mock('~/server/middleware/config/app', () => (req, _res, next) => {
   next();
 });
 jest.mock('~/server/services/PermissionService', () => ({
-  getEffectivePermissions: jest.fn(),
+  getResourcePermissionsMap: jest.fn().mockResolvedValue(new Map()),
   findAccessibleResources: jest.fn(),
 }));
 jest.mock('~/server/services/GraphApiService', () => ({}));

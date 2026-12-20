@@ -1,6 +1,10 @@
 import mongoose, { Schema } from 'mongoose';
 import { FileContext, FileSources } from 'librechat-data-provider';
-import type { RunFileProvenance, CodeOutputProvenance } from 'librechat-data-provider';
+import type {
+  CodeOutputProvenance,
+  MCPFileTransferMetadata,
+  RunFileProvenance,
+} from 'librechat-data-provider';
 import type { IMongoFile } from '~/types';
 import { codeEnvRefMapSchema, codeEnvRefSchema } from './codeEnvRef';
 
@@ -32,6 +36,17 @@ const codeOutputProvenanceSchema = new Schema<CodeOutputProvenance>(
   {
     messageId: { type: String, required: true },
     sha256: { type: String, required: true, match: /^[a-f0-9]{64}$/ },
+  },
+  { _id: false },
+);
+
+const mcpFileTransferProvenanceSchema = new Schema<MCPFileTransferMetadata>(
+  {
+    serverName: { type: String, required: true },
+    toolName: { type: String, required: true },
+    uri: { type: String },
+    sha256: { type: String, required: true, match: /^[a-f0-9]{64}$/ },
+    sandboxFilename: { type: String },
   },
   { _id: false },
 );
@@ -89,6 +104,7 @@ const file: Schema<IMongoFile> = new Schema(
       provisioning: { type: [String], default: undefined },
       deleting: { type: String, default: undefined },
       deletionPending: { type: Boolean, default: undefined },
+      deletionComplete: { type: Boolean, default: undefined },
     },
     object: {
       type: String,
@@ -173,6 +189,10 @@ const file: Schema<IMongoFile> = new Schema(
     height: Number,
     metadata: {
       codeOutput: { type: codeOutputProvenanceSchema, default: undefined },
+      mcpFileTransfer: {
+        type: mcpFileTransferProvenanceSchema,
+        default: undefined,
+      },
       runFile: {
         type: runFileProvenanceSchema,
         default: undefined,
@@ -305,6 +325,13 @@ file.index(
   },
 );
 file.index({ user: 1, tenantId: 1, trashedAt: 1, updatedAt: -1, _id: -1 });
+file.index({ user: 1, tenantId: 1, trashedAt: 1, originalName: 1, filename: 1, _id: 1 });
+file.index({ user: 1, tenantId: 1, trashedAt: 1, bytes: -1, _id: -1 });
+file.index({ user: 1, tenantId: 1, trashedAt: 1, context: 1, source: 1 });
+file.index(
+  { user: 1, tenantId: 1, trashedAt: 1, originalName: 1, _id: 1 },
+  { partialFilterExpression: { originalName: { $type: 'string' } } },
+);
 file.index({ createdAt: 1, updatedAt: 1 });
 file.index(
   { filename: 1, conversationId: 1, context: 1, tenantId: 1 },

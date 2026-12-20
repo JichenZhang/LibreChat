@@ -19,21 +19,32 @@ export {
   MessagePartsHostProvider,
   setDefaultMessagePartsHost,
 } from './react/host';
+export { parseDraft } from './core/parts/exhibit';
+export type {
+  ArtifactDraft,
+  SavedArtifacts,
+  ArtifactWriting,
+  LibraryArtifact,
+} from './core/parts/exhibit';
 export type {
   MessagePartsHost,
   MessagePartsUser,
   MessagePartsToast,
   MessagePartsShare,
   LoadedSkill,
+  SkillUndo,
+  SkillUndoResult,
   ContentPartsSlotProps,
   MessagePartMessage,
   MessagePartsMarkdownProps,
   MessagePartsImageProps,
+  MessagePartsFileLinkProps,
   MessagePartsFilePreviewProps,
   MarkdownCodeBlockProps,
   MarkdownMermaidProps,
   MarkdownExtensions,
   MessagePartsUserTextPreferences,
+  ExhibitPanel,
   ToolCallChrome,
   ToolCallLocalize,
   SetKeyDialogProps,
@@ -62,6 +73,7 @@ export {
   activeGenerationProtocolVersionByConvoId,
 } from './react/steer/atoms';
 export type { RevealedQueuedTurn } from './react/steer/atoms';
+export { useCompactionPhase, recordCompactionAtom } from './react/stream/compaction';
 export {
   runEndByIndex,
   resetQueueFamilies,
@@ -194,6 +206,8 @@ export {
   useMessagesHost,
   createMessagesHost,
   MessagesHostProvider,
+  PlaygroundGapProvider,
+  PlaygroundEditingContext,
   setDefaultMessagesHost,
   setDefaultMessageIcon,
   MessageIconSlot,
@@ -224,6 +238,8 @@ export type {
   MessageBodySlotProps,
 } from './react/messages/host';
 export { default as useStreamedAttachments } from './react/messages/useStreamedAttachments';
+export { default as useClipboardCopy } from './react/messages/clipboard';
+export type { ClipboardFormat } from './react/messages/clipboard';
 export { default as useMessageProcess } from './react/messages/useMessageProcess';
 export type { MessageProcess } from './react/messages/useMessageProcess';
 export { default as useContentMetadata } from './react/messages/useContentMetadata';
@@ -311,7 +327,12 @@ export { CodeBlockContext, CodeBlockProvider, useCodeBlockContext } from './reac
 export type { CodeBlockIndex } from './react/parts/codeIndex';
 export { ArtifactContext, ArtifactProvider, useArtifactContext } from './react/parts/artifactIndex';
 export type { ArtifactIndex } from './react/parts/artifactIndex';
-export { MediaContext, useMediaContext } from './react/parts/media';
+export {
+  MediaContext,
+  useMediaContext,
+  ConversationFilesContext,
+  ConversationFilesProvider,
+} from './react/parts/media';
 export { SearchContext, useSearchContext } from './react/parts/search';
 export { AppSuppressionContext } from './react/parts/apps';
 export type { SearchResults } from './react/parts/search';

@@ -1,4 +1,5 @@
-import { SUBSCRIPTION_RULES_DEFAULT } from 'librechat-data-provider';
+import { SUBSCRIPTION_RULES_DEFAULT, DEFAULT_CONNECTION_KINDS } from 'librechat-data-provider';
+import type { ConnectionKind } from 'librechat-data-provider';
 import type { EventConfig, Env } from './provider';
 import type { Resolved } from './providers';
 import type { Limits } from './occurrence';
@@ -49,6 +50,47 @@ export interface EventSettings extends Resolved {
  * are off, which they are unless `enabled` is true. The config holds only the names of the
  * variables; the values are read here and go no further than the returned object.
  */
+/**
+ * Whether the deployment lets a connection of this kind be made now. A connection of a kind
+ * taken off the list keeps working; only new ones are refused.
+ */
+export function allowsKind(
+  config: Partial<EventConfig> | null | undefined,
+  kind: ConnectionKind,
+): boolean {
+  return (config?.connections?.kinds ?? DEFAULT_CONNECTION_KINDS).includes(kind);
+}
+
+/**
+ * The token connection reconcile job's defaults: a pass a minute, at most 50 connections a pass,
+ * and every connection checked again against GitHub every six hours whatever changed.
+ */
+export const CONNECTION_DEFAULTS: Readonly<{
+  reconcileMs: number;
+  batch: number;
+  refreshMs: number;
+}> = {
+  reconcileMs: 60_000,
+  batch: 50,
+  refreshMs: 6 * 60 * 60 * 1000,
+};
+
+/** `endpoints.agents.events.connections` as the reconcile job reads it, defaults applied. */
+export function connectionSettings(config: Partial<EventConfig> | null | undefined): {
+  reconcileMs: number;
+  batch: number;
+  refreshMs: number;
+} {
+  const set = config?.connections;
+  return {
+    reconcileMs:
+      set?.reconcileSeconds == null ? CONNECTION_DEFAULTS.reconcileMs : set.reconcileSeconds * 1000,
+    batch: set?.reconcileBatch ?? CONNECTION_DEFAULTS.batch,
+    refreshMs:
+      set?.refreshMinutes == null ? CONNECTION_DEFAULTS.refreshMs : set.refreshMinutes * 60_000,
+  };
+}
+
 export function eventSettings(
   config: Partial<EventConfig> | null | undefined,
   env: Env,
@@ -59,6 +101,8 @@ export function eventSettings(
   return {
     limits: {
       excerpt: config.limits?.excerpt ?? LIMITS.excerpt,
+      linearSessionPrompt:
+        config.limits?.linearSessionPrompt ?? config.limits?.excerpt ?? LIMITS.linearSessionPrompt,
       fanout: config.limits?.fanout ?? LIMITS.fanout,
     },
     maxBodyBytes: config.maxBodyBytes ?? MAX_BODY_BYTES,
@@ -190,6 +234,8 @@ export interface RunSettings {
   failures: number;
   /** How long a run may stay active with no live generation before it is ended. */
   staleMs: number;
+  /** Event runs one pass of their sweep reads, at most. */
+  sweepBatch: number;
   /** The most of a subscription's runs one request for its history may ask for. */
   listed: number;
   /** The most conditions one subscription may hold. */
@@ -203,6 +249,7 @@ export const RUN_DEFAULTS: RunSettings = {
   maxPerHour: 100,
   failures: 5,
   staleMs: 30 * 60_000,
+  sweepBatch: 50,
   listed: 20,
   rules: SUBSCRIPTION_RULES_DEFAULT,
   activity: 20,
@@ -217,6 +264,7 @@ export function runSettings(config: Partial<EventConfig> | null | undefined): Ru
     maxPerHour,
     failures: runs?.failures ?? RUN_DEFAULTS.failures,
     staleMs: runs?.staleMinutes != null ? runs.staleMinutes * 60_000 : RUN_DEFAULTS.staleMs,
+    sweepBatch: runs?.sweepBatch ?? RUN_DEFAULTS.sweepBatch,
     listed: runs?.listed ?? RUN_DEFAULTS.listed,
     rules: config?.conditions?.maxRules ?? RUN_DEFAULTS.rules,
     activity: config?.log?.pageSize ?? RUN_DEFAULTS.activity,

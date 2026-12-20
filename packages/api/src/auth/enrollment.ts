@@ -7,6 +7,7 @@ import type { AuthMethod, TwoFactorEnrollmentUpdate } from '@librechat/data-sche
 import type { Request, Response } from 'express';
 import type {
   TwoFactorConfigReader,
+  TwoFactorEnrollmentRequest,
   TwoFactorEnrollmentDependencies,
   StoredTwoFactorAccount,
 } from './twoFactor';
@@ -30,6 +31,7 @@ import {
   verifyTwoFactorLoginChallengeToken,
   readTwoFactorConfig,
 } from './twoFactor';
+import { sanitizeAzureUser } from '~/cdn/response';
 import { getAuthorizingCredential } from './gates';
 import { getRefreshGraceMs } from './localRefresh';
 import { sanitizeUserForResponse } from './user';
@@ -41,26 +43,76 @@ type ChallengeRequest = Request<Record<string, string>, object, LoginChallengeBo
 type SetupRequest = Request<Record<string, string>, object, SetupBody> & {
   user?: { id: string };
   twoFactorEnrollmentNonce?: string;
+  twoFactorSetupCancelledAt?: Date | null;
   /** The login method carried by the setup/acknowledgement/finalization token this request
    *  presented, stamped by the matching `require...` middleware in `./twoFactor`. */
   twoFactorEnrollmentAuthMethod?: AuthMethod;
 };
-type CancelRequest = Request & {
-  user?: { id: string };
+type CancelRequest = TwoFactorEnrollmentRequest & {
   cookies?: { refreshToken?: string };
-  twoFactorSetupExpired?: boolean;
 };
 
-/** Only the staged secret is read, to condition the discard on it; the rest scopes the cookies. */
-const CANCEL_ENROLLMENT_PROJECTION = '+pendingTotpSecret _id tenantId orgId storageRegion';
+/** Read the cutoff for the conditional cancel write and the metadata used to clear cookies. */
+const CANCEL_ENROLLMENT_PROJECTION = '+twoFactorSetupCancelledAt _id tenantId orgId storageRegion';
 
-export function clearEnrollmentNonces(
-  update: TwoFactorEnrollmentUpdate,
-): TwoFactorEnrollmentUpdate {
+type ClearedEnrollmentNonces = {
+  twoFactorAcknowledgementNonceHash: null;
+  twoFactorFinalizationNonceHash: null;
+};
+
+export function clearEnrollmentNonces<T extends TwoFactorEnrollmentUpdate>(
+  update: T,
+): Omit<T, keyof ClearedEnrollmentNonces> & ClearedEnrollmentNonces {
   return {
     ...update,
     twoFactorAcknowledgementNonceHash: null,
     twoFactorFinalizationNonceHash: null,
+  };
+}
+
+type SetupWrite = {
+  pendingTotpSecret: string;
+  pendingBackupCodes: NonNullable<TwoFactorEnrollmentUpdate['pendingBackupCodes']>;
+} & ClearedEnrollmentNonces;
+
+/** Writes setup state only if the required setup token survived the cancellation fence. */
+export function createFinishTwoFactorSetup(deps: {
+  updateUser: (userId: string, update: SetupWrite) => Promise<{ email?: string } | null>;
+  updateTwoFactorEnrollment: TwoFactorEnrollmentDependencies['updateTwoFactorEnrollment'];
+}) {
+  return async (
+    req: TwoFactorEnrollmentRequest,
+    res: Response,
+    input: {
+      userId: string;
+      encryptedSecret: string;
+      backupCodes: NonNullable<TwoFactorEnrollmentUpdate['pendingBackupCodes']>;
+      plainCodes: string[];
+      otpauthUrl: (email: string) => string;
+      email?: string;
+    },
+  ): Promise<Response> => {
+    const update = clearEnrollmentNonces({
+      pendingTotpSecret: input.encryptedSecret,
+      pendingBackupCodes: input.backupCodes,
+    });
+    const cutoff = req.twoFactorSetupCancelledAt;
+    const user =
+      cutoff === undefined
+        ? await deps.updateUser(input.userId, update)
+        : await deps.updateTwoFactorEnrollment(
+            input.userId,
+            { twoFactorSetupCancelledAt: cutoff },
+            update,
+          );
+    if (!user)
+      return res.status(401).json({ message: 'Invalid or expired two-factor setup token' });
+    return res.status(200).json({
+      otpauthUrl: input.otpauthUrl(
+        ('email' in user && typeof user.email === 'string' && user.email) || input.email || '',
+      ),
+      backupCodes: input.plainCodes,
+    });
   };
 }
 
@@ -79,6 +131,7 @@ export type EnrollmentUserWrite = (
 
 export interface EnrollmentControllerDependencies
   extends Omit<TwoFactorEnrollmentDependencies, 'getUserById' | 'getTOTPSecret' | 'verifyTOTP'> {
+  endpoint?: string;
   getAppConfig?: TwoFactorConfigReader;
   updateUser: EnrollmentUserWrite;
   /** Resolves once no cached auth document from before the enrollment can be served. */
@@ -106,8 +159,8 @@ export interface EnrollmentControllerDependencies
   ) => Promise<string>;
 }
 
-const sanitizeUser = (user: StoredTwoFactorAccount) => ({
-  ...sanitizeUserForResponse(user),
+const sanitizeUser = (user: StoredTwoFactorAccount, endpoint?: string) => ({
+  ...sanitizeAzureUser(sanitizeUserForResponse(user), endpoint),
   id: user._id.toString(),
 });
 
@@ -217,7 +270,7 @@ export function createEnrollmentControllers(
         return res.status(401).json({ message: 'Invalid 2FA code or backup code' });
       }
 
-      const userData = sanitizeUser(user);
+      const userData = sanitizeUser(user, deps.endpoint);
       const authToken = await deps.setAuthTokens(user._id, res, null, req, {
         authMethod: credential.authMethod,
       });
@@ -251,7 +304,12 @@ export function createEnrollmentControllers(
       }
 
       const config = await readTwoFactorConfig(deps.getAppConfig);
-      const result = await confirmTwoFactorSetup(userId, req.body?.token, deps);
+      const result = await confirmTwoFactorSetup(
+        userId,
+        req.body?.token,
+        deps,
+        req.twoFactorSetupCancelledAt,
+      );
       if (!result.ok) {
         return res.status(result.status).json({ message: result.message });
       }
@@ -313,7 +371,7 @@ export function createEnrollmentControllers(
         return res.status(result.status).json({ message: result.message });
       }
 
-      const userData = sanitizeUser(result.user);
+      const userData = sanitizeUser(result.user, deps.endpoint);
       const retired = await retireForEnrollment(
         userId,
         result.user.twoFactorEnrolledAt ? new Date(result.user.twoFactorEnrolledAt) : undefined,
@@ -356,21 +414,6 @@ export function createEnrollmentControllers(
     }
   };
 
-  /** Conditioned on the secret it saw, so an enrollment promoted meanwhile is never undone. */
-  const discardStagedEnrollment = async (
-    userId: string,
-    pendingTotpSecret?: string,
-  ): Promise<void> => {
-    if (!pendingTotpSecret) {
-      return;
-    }
-    await deps.updateTwoFactorEnrollment(
-      userId,
-      { pendingTotpSecret },
-      clearEnrollmentNonces({ pendingTotpSecret: null, pendingBackupCodes: [] }),
-    );
-  };
-
   /**
    * Lets a user holding only a setup token leave required enrollment. The access-token logout needs
    * a bearer they do not have, and a refresh session left alive would hand them straight back to
@@ -401,10 +444,25 @@ export function createEnrollmentControllers(
       /** Cleared before any fallible write, so a failure cannot leave the credential in the browser. */
       clearSessionCookies(res, user ?? {}, userId, deps);
 
-      const work = [endBrowserSession(session)];
+      const work: Promise<unknown>[] = [endBrowserSession(session)];
       /** An expired token proves who is leaving, not that the staged enrollment is theirs to discard. */
-      if (!req.twoFactorSetupExpired) {
-        work.push(discardStagedEnrollment(userId, user?.pendingTotpSecret));
+      if (!req.twoFactorSetupExpired && user) {
+        const previous = req.twoFactorSetupCancelledAt;
+        const expected =
+          previous === undefined ? (user.twoFactorSetupCancelledAt ?? null) : previous;
+        const issued = req.twoFactorSetupIssuedAtMs ?? (req.twoFactorSetupIssuedAt ?? 0) * 1000;
+        const cutoff = new Date(Math.max(Date.now(), issued, expected?.getTime() ?? 0));
+        work.push(
+          deps.updateTwoFactorEnrollment(
+            userId,
+            { twoFactorSetupCancelledAt: expected },
+            clearEnrollmentNonces({
+              twoFactorSetupCancelledAt: cutoff,
+              pendingTotpSecret: null,
+              pendingBackupCodes: [],
+            }),
+          ),
+        );
       }
       const outcomes = await Promise.allSettled(work);
       const failures = outcomes.filter(
@@ -447,6 +505,7 @@ export interface OptInConfirmationDependencies
     | 'findSession'
     | 'clearCloudFrontCookies'
     | 'awaitAuthUserDocEviction'
+    | 'endpoint'
   > {
   deleteAllUserSessions: (
     query: { userId: string },
@@ -575,7 +634,9 @@ export function createOptInTwoFactorConfirmation(deps: OptInConfirmationDependen
         return res.status(401).json({ message: 'Unauthorized' });
       }
 
-      return res.status(200).json({ token: authToken, user: sanitizeUser(promoted) });
+      return res
+        .status(200)
+        .json({ token: authToken, user: sanitizeUser(promoted, deps.endpoint) });
     } catch (err) {
       logger.error('[confirm2FA]', err);
       if (!withdrawAfterCommit) {

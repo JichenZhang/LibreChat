@@ -65,7 +65,7 @@ type PreparationInput = {
   agent: PreparationAgent;
   messages: readonly BranchMessage[];
   historicalFiles: readonly TFile[];
-  configServers?: Record<string, { timeout?: number }>;
+  resolveMCPConfig?: () => Promise<Record<string, { timeout?: number }>>;
   signal?: AbortSignal;
 };
 
@@ -93,7 +93,7 @@ export function createWorkspacePreparation({
   conversationId?: string;
   runId?: string;
 }): (input: PreparationInput) => Promise<string | undefined> {
-  return async ({ agent, messages, historicalFiles, configServers, signal }) => {
+  return async ({ agent, messages, historicalFiles, resolveMCPConfig, signal }) => {
     const ctx = getContext(agent.id);
     const catalog = ctx?.mcpAvailableTools?.['workspace-mcp'];
     const delimiter = Constants.mcp_delimiter;
@@ -129,6 +129,8 @@ export function createWorkspacePreparation({
         : (requestSignal ?? signal);
     callerSignal?.throwIfAborted();
     // Same effective timeout as MCP transport: unset/zero uses 60 seconds.
+    const configServers = await resolveMCPConfig?.();
+    callerSignal?.throwIfAborted();
     const timeout = configServers?.['workspace-mcp']?.timeout || 60_000;
     const deadline = new AbortController();
     const timer = setTimeout(

@@ -154,7 +154,7 @@ describe('request-bound Workspace preparation', () => {
     const state = fixture({ deadline: true });
     const result = await state.prepare({
       ...state.input,
-      configServers: { 'workspace-mcp': { timeout: 25 } },
+      resolveMCPConfig: async () => ({ 'workspace-mcp': { timeout: 25 } }),
     });
     expect(result).toContain('workspace_copy_deadline');
     expect(result).not.toContain('"workspace_path"');
@@ -170,7 +170,7 @@ describe('request-bound Workspace preparation', () => {
         const state = fixture({ deadline: true });
         const pending = state.prepare({
           ...state.input,
-          configServers: { 'workspace-mcp': { timeout } },
+          resolveMCPConfig: async () => ({ 'workspace-mcp': { timeout } }),
         });
         await jest.advanceTimersByTimeAsync(59_999);
         expect(state.db.release).not.toHaveBeenCalled();

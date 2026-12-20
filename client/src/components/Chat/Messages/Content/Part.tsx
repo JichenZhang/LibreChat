@@ -1,4 +1,5 @@
 import { memo } from 'react';
+import { clickHouseToolInfo } from '@librechat/chat/clickhouse';
 import { Part as ChatPart, extendPartRenderers } from '@librechat/chat/components';
 import type { StoredContentPart, TAttachment } from 'librechat-data-provider';
 import type { PartRenderers } from '@librechat/chat/components';
@@ -17,8 +18,10 @@ setAppApprovalHooks({
   useAskAnswerMode,
 });
 
-/** The chat package's renderers: this app draws every part with them. */
+/** The chat package's renderers: this app draws every part with them, and the tools of a ClickHouse
+ *  server with the package's card for them. */
 export const renderers: PartRenderers = extendPartRenderers({
+  matchToolInfo: clickHouseToolInfo(),
   tools: {
     help_submit_feedback: ({ toolCall }) => (
       <HelpReceiptView output={toolCall.output ?? undefined} />

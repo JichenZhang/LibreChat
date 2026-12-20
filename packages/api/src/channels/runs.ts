@@ -1,6 +1,9 @@
 import { z } from 'zod';
 import { ChannelRunConflict } from '@librechat/data-schemas';
 import {
+  slackRunActorSchema,
+  sameChannelRunActor,
+  channelActorMatchesChannel,
   responseReviewDecisionSchema,
   CHANNEL_DELIVERY_PARTS_HARD_MAX,
   CHANNEL_DELIVERY_TEXT_MAX_CHARS,
@@ -26,6 +29,7 @@ import type {
 import type { Request, Response, RequestHandler } from 'express';
 import type { ResponseDecisionSubmission } from '~/agents/responses/decision';
 import type { createChannelArtifactService } from './artifacts';
+import type { ChannelResponseProjection } from './responses';
 import type { ChannelServiceGuard } from './types';
 import { ChannelExecutionError } from './execution';
 import { ChannelArtifactError } from './artifacts';
@@ -41,6 +45,8 @@ export interface ChannelRunDependencies {
     submitInteractiveReview: ResponseDecisionSubmission;
   };
   responseCredential?: (run: ChannelRunRecord) => Promise<string>;
+  /** Deletes the run's key once the run is cancelled and no Response was stored for it. */
+  retireCredential?: (run: ChannelRunRecord) => Promise<void>;
   storage: ChannelRunStorage;
   guard: ChannelServiceGuard;
   /** Live tenant membership, agent ACL and explicit channel/link authority, never payload userId. */
@@ -48,9 +54,8 @@ export interface ChannelRunDependencies {
     channel: AgentChannelRecord,
     actor: ChannelRunAdmission['actor'],
   ) => Promise<ChannelRunPrincipal | null>;
-  advance: (
-    run: ChannelRunRecord,
-  ) => Promise<{ snapshot: ChannelRunSnapshot; generationCreatedAt?: number }>;
+  /** The response's state, and the answer so far, which the view carries but storage never sees. */
+  advance: (run: ChannelRunRecord) => Promise<ChannelResponseProjection>;
   retireForAuthorityLoss: (run: ChannelRunRecord) => Promise<'stopped' | 'pending'>;
   now?: () => number;
   leaseMs?: number;
@@ -66,7 +71,7 @@ const id = z
   .min(1)
   .max(256)
   .regex(/^[\w:.-]+$/);
-const actorSchema = z.object({ teamId: id, appId: id, externalUserId: id }).strict();
+const actorSchema = slackRunActorSchema;
 const fenceSchema = z.object({ runId: id, owner: id, epoch: z.number().int().positive() }).strict();
 const admissionSchema = z
   .object({
@@ -162,6 +167,21 @@ const progressSettleBody = z
       .strict(),
   })
   .strict();
+const previewBeginBody = z.object({ fence: fenceSchema }).strict();
+const previewSettleBody = z
+  .object({
+    fence: fenceSchema,
+    receipt: z
+      .object({
+        outcome: z.enum(['confirmed', 'retryable', 'unknown', 'permanent_failure']),
+        attempts: z.number().int().positive(),
+        externalMessageKey: id.optional(),
+        retryAt: z.number().int().nonnegative().optional(),
+        errorCode: id.optional(),
+      })
+      .strict(),
+  })
+  .strict();
 const settleBody = z
   .object({
     fence: fenceSchema,
@@ -233,6 +253,7 @@ export function channelRunView(run: ChannelRunRecord): ChannelRunView {
         }
       : undefined,
     progress: run.progress,
+    preview: run.preview,
     plan: run.plan
       ? { ...run.plan, parts: run.plan.parts.filter((part) => !part.traceUrl) }
       : undefined,
@@ -248,6 +269,7 @@ export type ChannelRunHandlers = Record<
   | 'review'
   | 'submitReview'
   | 'cancel'
+  | 'retry'
   | 'stopThread'
   | 'admit'
   | 'claim'
@@ -261,6 +283,8 @@ export type ChannelRunHandlers = Record<
   | 'beginProgress'
   | 'settleProgress'
   | 'reconcileProgress'
+  | 'beginPreview'
+  | 'settlePreview'
   | 'reconcileDelivery'
   | 'begin'
   | 'checkpointUpload'
@@ -297,11 +321,24 @@ export function createChannelRunHandlers(deps: ChannelRunDependencies): ChannelR
   async function hasAuthority(channel: AgentChannelRecord, run: ChannelRunRecord) {
     return hasChannelRunAuthority(channel, run, deps.resolvePrincipal);
   }
+  function conversationUrl(run: ChannelRunRecord): string | undefined {
+    if (!deps.publicBaseUrl || !run.execution?.conversationId || !run.execution.responseId) return;
+    try {
+      return new URL(
+        `c/${encodeURIComponent(run.execution.conversationId)}`,
+        `${deps.publicBaseUrl.replace(/\/+$/, '')}/`,
+      ).toString();
+    } catch {
+      return undefined;
+    }
+  }
   async function presentRun(
     channel: AgentChannelRecord,
     run: ChannelRunRecord,
   ): Promise<ChannelRunView> {
     const view = channelRunView(run);
+    const link = conversationUrl(run);
+    if (link) view.conversationUrl = link;
     let traceUrl: string | undefined;
     if (run.snapshot?.summary && deps.summarize) {
       try {
@@ -406,9 +443,7 @@ export function createChannelRunHandlers(deps: ChannelRunDependencies): ChannelR
       return;
     }
     if (
-      actor.teamId !== run.admission.actor.teamId ||
-      actor.appId !== run.admission.actor.appId ||
-      actor.externalUserId !== run.admission.actor.externalUserId ||
+      !sameChannelRunActor(actor, run.admission.actor) ||
       (parsed.data.externalChannelId != null &&
         parsed.data.externalChannelId !== run.admission.externalChannelId) ||
       revision !== run.principal.channelRevision
@@ -450,7 +485,7 @@ export function createChannelRunHandlers(deps: ChannelRunDependencies): ChannelR
         return;
       }
       const { actor, externalThreadKey, externalChannelId, eventAt } = parsed.data;
-      if (actor.teamId !== channel.slack?.teamId || actor.appId !== channel.slack?.appId) {
+      if (!channelActorMatchesChannel(channel, actor)) {
         res.status(403).json({ error: 'channel_action_forbidden' });
         return;
       }
@@ -560,6 +595,38 @@ export function createChannelRunHandlers(deps: ChannelRunDependencies): ChannelR
         .status(accepted ? 202 : 409)
         .json(accepted ? { cancellationRequested: true } : { error: 'run_not_cancellable' });
     }),
+    retry: guarded(async (req, res, channel) => {
+      const run = await actionRun(req, res, channel);
+      if (!run) return;
+      if (
+        !req.body.externalChannelId ||
+        run.workspaceId !== channel.workspaceId ||
+        run.agentId !== channel.agentId ||
+        run.state !== 'failed' ||
+        run.snapshot?.status !== 'failed' ||
+        !run.snapshot.retryable
+      ) {
+        res.status(409).json({ error: 'run_not_retryable' });
+        return;
+      }
+      const result = await deps.storage.admit(
+        {
+          tenantId: channel.tenantId ?? '_',
+          channelId: channel.channelId,
+          agentId: channel.agentId,
+          workspaceId: channel.workspaceId,
+          principal: run.principal,
+          admission: {
+            ...run.admission,
+            eventId: `retry:${run.runId}`,
+          },
+        },
+        now(),
+      );
+      res
+        .status(result.duplicate ? 200 : 201)
+        .json({ runId: result.run.runId, duplicate: result.duplicate });
+    }),
     admit: guarded(async (req, res, channel) => {
       const parsed = admissionSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -567,10 +634,7 @@ export function createChannelRunHandlers(deps: ChannelRunDependencies): ChannelR
         return;
       }
       const admission = parsed.data;
-      if (
-        admission.actor.teamId !== channel.slack?.teamId ||
-        admission.actor.appId !== channel.slack?.appId
-      ) {
+      if (!channelActorMatchesChannel(channel, admission.actor)) {
         res.status(403).json({ error: 'channel_actor_mismatch' });
         return;
       }
@@ -667,7 +731,20 @@ export function createChannelRunHandlers(deps: ChannelRunDependencies): ChannelR
         res.status(409).json({ error: 'execution_protocol_conflict' });
         return;
       }
-      if (run.cancellationRequested && !run.execution.apiKeyId) {
+      let unstarted = run.cancellationRequested && !run.execution.apiKeyId;
+      if (run.cancellationRequested && run.execution.apiKeyId && !run.execution.responseId) {
+        const recovered = await deps.storage.recoverResponse(
+          channel.tenantId ?? '_',
+          binding.fence,
+          now(),
+        );
+        if (recovered) run = recovered;
+        else {
+          await deps.retireCredential?.(run);
+          unstarted = true;
+        }
+      }
+      if (unstarted) {
         const settled = await deps.storage.finishUnstartedResponseCancellation(
           channel.tenantId ?? '_',
           binding.fence,
@@ -677,18 +754,6 @@ export function createChannelRunHandlers(deps: ChannelRunDependencies): ChannelR
           settled: await presentRun(channel, settled),
         } satisfies ChannelResponsePreparation);
         return;
-      }
-      if (run.cancellationRequested && !run.execution.responseId) {
-        const recovered = await deps.storage.recoverResponse(
-          channel.tenantId ?? '_',
-          binding.fence,
-          now(),
-        );
-        if (!recovered) {
-          res.status(409).json({ error: 'response_cancellation_pending' });
-          return;
-        }
-        run = recovered;
       }
       if (!deps.responseCredential) {
         res.status(503).json({ error: 'response_credential_unavailable' });
@@ -776,7 +841,9 @@ export function createChannelRunHandlers(deps: ChannelRunDependencies): ChannelR
         now(),
         result.generationCreatedAt,
       );
-      res.json(await presentRun(channel, run));
+      const view = await presentRun(channel, run);
+      if (result.live && run.state === 'executing' && !run.plan) view.live = result.live;
+      res.json(view);
     }),
     plan: guarded(async (req, res, channel) => {
       const parsed = planBody.safeParse(req.body);
@@ -878,6 +945,46 @@ export function createChannelRunHandlers(deps: ChannelRunDependencies): ChannelR
             channel.tenantId ?? '_',
             binding.fence,
             { ...parsed.data.receipt, revision: parsed.data.revision },
+            now(),
+          ),
+        ),
+      );
+    }),
+    beginPreview: guarded(async (req, res, channel) => {
+      const parsed = previewBeginBody.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'invalid_preview_operation' });
+        return;
+      }
+      const binding = await bound(req, res, channel, parsed.data.fence);
+      if (!binding) return;
+      res.json(
+        await presentRun(
+          channel,
+          await deps.storage.beginPreview(channel.tenantId ?? '_', binding.fence, now()),
+        ),
+      );
+    }),
+    settlePreview: guarded(async (req, res, channel) => {
+      const parsed = previewSettleBody.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'invalid_preview_receipt' });
+        return;
+      }
+      const binding = await bound(req, res, channel, parsed.data.fence);
+      if (!binding) return;
+      const key = parsed.data.receipt.externalMessageKey;
+      if (key && !key.startsWith(`${binding.run.admission.externalChannelId}:`)) {
+        res.status(400).json({ error: 'delivery_destination_mismatch' });
+        return;
+      }
+      res.json(
+        await presentRun(
+          channel,
+          await deps.storage.settlePreview(
+            channel.tenantId ?? '_',
+            binding.fence,
+            parsed.data.receipt,
             now(),
           ),
         ),

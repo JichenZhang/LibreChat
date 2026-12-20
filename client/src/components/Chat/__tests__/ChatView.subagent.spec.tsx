@@ -17,6 +17,7 @@ jest.mock('~/hooks/AuthContext', () => ({
 jest.mock('react-router-dom', () => ({
   useParams: () => ({ conversationId: 'child-thread' }),
   useLocation: () => ({ pathname: '/c/child-thread', search: '' }),
+  useSearchParams: () => [new URLSearchParams()],
 }));
 
 jest.mock('recoil', () => ({

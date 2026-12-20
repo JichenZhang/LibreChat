@@ -1,31 +1,36 @@
 const cookies = require('cookie');
 const jwksRsa = require('jwks-rsa');
-const { logger, getTenantId, runAsSystem } = require('@librechat/data-schemas');
-const { CacheKeys, SystemRoles } = require('librechat-data-provider');
+const { logger, getTenantId } = require('@librechat/data-schemas');
+const { CacheKeys, ErrorTypes, SystemRoles } = require('librechat-data-provider');
 const { Strategy: JwtStrategy, ExtractJwt } = require('passport-jwt');
 const {
   isEnabled,
   isTokenRetired,
   continueAfterBearerRetirement,
   findOpenIDUser,
-  getOpenIdEmail,
+  getOpenIdEmailEvidence,
+  confirmOpenIdEmailBinding,
   getOpenIdIssuer,
   isOpenIdIssuerMatch,
   buildAuthUserDocCacheKey,
   getAuthUserDocCacheMode,
   getCurrentCachedAuthUserDoc,
-  isAuthUserAdmissible,
+  isAuthUserDeletionFenced,
+  withAuthUserDeletionFence,
   getValidOpenIdReuseUserId,
   invalidateCachedAuthUserDoc,
   setCachedAuthUserDoc,
   timeAuthUserLookup,
   getHttpsProxyAgent,
   isAccessTokenJwt,
+  selectOpenIDSessionTokens,
   getOpenIDBearerAudiences,
   math,
 } = require('@librechat/api');
-const { updateUser, findUser, isAgentTriggerPrincipalActive } = require('~/models');
+const { updateUser, findUser } = require('~/models');
 const getLogStores = require('~/cache/getLogStores');
+
+const findUserWithDeletionFence = withAuthUserDeletionFence(findUser);
 
 function decodeJwtExpiry(token) {
   try {
@@ -166,8 +171,8 @@ const openIdJwtLogin = (openIdConfig) => {
           ? { result: { user: cachedUser, error: null, migration: false } }
           : await timeAuthUserLookup(() =>
               findOpenIDUser({
-                findUser,
-                email: payload ? getOpenIdEmail(payload) : undefined,
+                findUser: findUserWithDeletionFence,
+                ...getOpenIdEmailEvidence(payload, 'openIdJwtLogin'),
                 openidId: payload?.sub,
                 openidIssuer,
                 idOnTheSource: payload?.oid,
@@ -191,15 +196,22 @@ const openIdJwtLogin = (openIdConfig) => {
             (message) => logger.warn(message),
             async () => {
               user.id = user._id.toString();
-              const admissible = await isAuthUserAdmissible(user.id, {
-                fenceChecked: Boolean(servedCachedUser),
-                isPrincipalActive: (id) => runAsSystem(() => isAgentTriggerPrincipalActive(id)),
-              });
-              if (!admissible) {
+              if (isAuthUserDeletionFenced(user)) {
                 done(null, false, {
                   message: 'Account deletion is in progress',
                   code: 'ACCOUNT_DELETION_IN_PROGRESS',
                 });
+                return;
+              }
+              if (
+                !(await confirmOpenIdEmailBinding(
+                  lookupResult,
+                  payload?.sub,
+                  openidIssuer,
+                  updateUser,
+                ))
+              ) {
+                done(null, false, { message: ErrorTypes.AUTH_FAILED });
                 return;
               }
               /** Absent on the full doc means local user; null skips getUserPrincipals' fallback lookup */
@@ -238,18 +250,10 @@ const openIdJwtLogin = (openIdConfig) => {
                 }
               }
 
-              /** Read tokens from session (server-side) to avoid large cookie issues */
-              const sessionTokens = req.session?.openidTokens;
-              let accessToken = sessionTokens?.accessToken;
-              let idToken = sessionTokens?.idToken;
-              let refreshToken = sessionTokens?.refreshToken;
-
-              /** Fallback to cookies for backward compatibility */
-              if (!accessToken || !refreshToken || !idToken) {
-                accessToken = accessToken || parsedCookies.openid_access_token;
-                idToken = idToken || parsedCookies.openid_id_token;
-                refreshToken = refreshToken || parsedCookies.refreshToken;
-              }
+              const { accessToken, idToken, refreshToken } = selectOpenIDSessionTokens(
+                req.session?.openidTokens,
+                parsedCookies,
+              );
 
               /**
                * The raw bearer only stands in for a missing stored access token when it is

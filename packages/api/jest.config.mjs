@@ -1,6 +1,7 @@
 import { maxWorkers, workerIdleMemoryLimit } from '../../config/jest.workers.cjs';
 
 const esModules = [
+  'mongodb',
   '@librechat/agents',
   '@librechat/code',
   '@langchain/langgraph',
@@ -8,12 +9,16 @@ const esModules = [
   '@langchain/langgraph-sdk',
   '@mistralai/mistralai',
   '@modelcontextprotocol/ext-apps',
+  // The real OTLP HTTP transport lazily imports node:http and node:https.
+  '@opentelemetry/otlp-exporter-base',
+  'css-what',
   'domelementtype',
   'domhandler',
   'dom-serializer',
   'domutils',
   'entities',
   'htmlparser2',
+  'parse5',
   'sanitize-html',
   'uuid',
 ].join('|');
@@ -36,6 +41,7 @@ export default {
     '\\.[cm]?[jt]sx?$': [
       'babel-jest',
       {
+        plugins: ['@babel/plugin-transform-dynamic-import'],
         presets: [
           ['@babel/preset-env', { targets: { node: 'current' } }],
           '@babel/preset-typescript',

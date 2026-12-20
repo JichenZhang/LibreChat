@@ -43,13 +43,13 @@ type MessageTriggerFields = {
   labels?: string[];
 };
 
+type MessageTriggerItem = { repo?: string; number?: number; kind?: 'issue'; item?: string };
+
 /** What an outside event was about. See `tTriggerDetailSchema` for each field. */
-export type MessageTriggerDetail = MessageTriggerFields & {
-  repo?: string;
-  number?: number;
-  item?: string;
-  more?: Array<MessageTriggerEvent & MessageTriggerFields>;
-};
+export type MessageTriggerDetail = MessageTriggerFields &
+  MessageTriggerItem & {
+    more?: Array<MessageTriggerEvent & MessageTriggerFields & MessageTriggerItem>;
+  };
 
 /** What a sender posted, for an event about no item. See `tTriggerNoticeSchema`. */
 export type MessageTriggerNotice = { kind?: string; text?: string; bytes?: number };
@@ -80,6 +80,7 @@ export interface ISubagentTaskControlReceipt {
 
 // @ts-ignore
 export interface IMessage extends Document {
+  generationWriteEpoch?: number;
   /** Public content capture version and expected terminal watermark; never a transcript. */
   subagentContent?: { version: 1; throughSequence?: number; deleted?: boolean };
   messageId: string;
@@ -99,7 +100,10 @@ export interface IMessage extends Document {
   /** Owner-history projection only. */
   hasCheckpointSummary?: boolean;
   /** Authenticated ciphertext, available only through the owner-view read. */
+  chatCompletionReceipt?: Record<string, unknown>;
   privateText?: string;
+  /** Authenticated source envelope for owner-scoped Responses document continuations. */
+  responseFileReplay?: string;
   privacyRevision?: string;
   privateTextTokens?: string[];
   isCreatedByUser: boolean;
@@ -112,6 +116,10 @@ export interface IMessage extends Document {
   userSubmittedMessageFieldPaths?: UserSubmittedMessageFieldPath[];
   isTemporary?: boolean;
   unfinished?: boolean;
+  playgroundEdge?: string;
+  playgroundSequence?: number;
+  playgroundTurn?: string;
+  playgroundOrigin?: boolean;
   checkpointReservation?: { token: string; scope: string; until: Date };
   snapshotOwner?: { streamId: string; createdAt: number; version: number };
   error?: boolean;
@@ -135,7 +143,6 @@ export interface IMessage extends Document {
   };
   plugins?: unknown[];
   content?: unknown[];
-  thread_id?: string;
   iconURL?: string;
   addedConvo?: boolean;
   metadata?: Record<string, unknown>;

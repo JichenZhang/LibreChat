@@ -37,7 +37,9 @@ function build(
     subscriptions,
     connections,
     access: async () => 'ok',
+    visible: async (ids) => new Set(ids),
     grants: () => ({}) as unknown as RunGrantService<SubscriptionIdentity>,
+    grantStates: async () => ({}),
     ...(record && { runs: record }),
   });
   const built = express();
@@ -242,6 +244,7 @@ describe("a subscription's latest runs", () => {
       actors: ['write', 'any'],
       placeholders: true,
       rules: 20,
+      reply: true,
     });
   });
 });
@@ -269,6 +272,7 @@ describe('whether a run can be put on record here', () => {
         actors: ['write', 'any'],
         placeholders: true,
         rules: 20,
+        reply: true,
       });
       // Reading it drops nothing.
       const names = (await collection.indexes()).map((index) => index.name);
@@ -290,6 +294,7 @@ describe('whether a run can be put on record here', () => {
         actors: ['write', 'any'],
         placeholders: true,
         rules: 20,
+        reply: true,
       });
     } finally {
       await collection.dropIndex('held');

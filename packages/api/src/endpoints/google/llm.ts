@@ -36,8 +36,16 @@ type GeminiFlashThinkingRule = {
   blockedParams?: ReadonlyArray<string>;
 };
 
-/** Argon returns HTTP 400 for a candidate count; `n` is its OpenAI-compatible alias. */
+/** Argon and Carbon return HTTP 400 for a candidate count; `n` is its OpenAI-compatible alias. */
 const geminiArgonBlockedParams = ['candidateCount', 'candidate_count', 'n'] as const;
+
+/** Carbon also rejects explicit caching, and a thinking budget under any name. */
+const geminiCarbonBlockedParams = [
+  ...geminiArgonBlockedParams,
+  'cachedContent',
+  'cached_content',
+  'maxReasoningTokens',
+] as const;
 
 /**
  * Gemini Flash models (3.5+) that drop the deprecated sampling parameters
@@ -55,13 +63,28 @@ const geminiArgonBlockedParams = ['candidateCount', 'candidate_count', 'n'] as c
  * ignored, `thinkingBudget` rejected); its allowlisted `cyber-permissive`
  * variant defaults to `high`. Gemini 4 Neon defaults to `high`, adds `xhigh`, rejects
  * `minimal` and `thinkingBudget` with HTTP 400, and supports implicit caching only.
+ * Gemini 4 Carbon takes `low`/`medium`/`high`, defaulting to `medium` (`high` on
+ * `cyber-permissive`), and supports implicit caching only.
  * @see https://ai.google.dev/gemini-api/docs/latest-model#api-changes-and-parameter-updates
  * @see https://ai.google.dev/gemini-api/docs/models/gemini-3.7-flash
  * @see https://ai.google.dev/gemini-api/docs/models/gemini-3.8-flash
  * @see https://ai.google.dev/gemini-api/docs/models/gemini-4-argon
  * @see https://aistudio.google.com/docs/models/gemini-4-neon
+ * @see https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/guides/gemini-4-carbon
  */
 const geminiFlashThinkingRules: ReadonlyArray<GeminiFlashThinkingRule> = [
+  {
+    id: 'gemini-4-carbon-cyber-permissive',
+    default: 'HIGH',
+    substitutions: { MINIMAL: 'LOW', THINKING_LEVEL_UNSPECIFIED: 'HIGH' },
+    blockedParams: geminiCarbonBlockedParams,
+  },
+  {
+    id: 'gemini-4-carbon',
+    default: 'MEDIUM',
+    substitutions: { MINIMAL: 'LOW', THINKING_LEVEL_UNSPECIFIED: 'MEDIUM' },
+    blockedParams: geminiCarbonBlockedParams,
+  },
   {
     id: 'gemini-4-neon',
     default: 'HIGH',
@@ -128,8 +151,10 @@ const googleThinkingLevels = new Set<GoogleThinkingLevel>([
  * moves to the multi-region that contains it, so data stays in the same
  * geography; a region outside `us` and `eu` is kept rather than sent to `global`.
  * @see https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini/4-argon
+ * @see https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini/4-carbon
  */
 const vertexMultiRegionOnlyModels = [
+  'gemini-4-carbon',
   'gemini-4-argon',
   'gemini-4-hydrogen',
   'gemini-4-neon',
@@ -280,6 +305,22 @@ function resolveVertexModelLocation(model: string, location: string): string {
   }
   const match = vertexRegionMultiRegions.find(([prefix]) => location.startsWith(prefix));
   return match?.[1] ?? location;
+}
+
+/**
+ * Caps a numeric `maxOutputTokens` at the model's output limit so Google/Vertex AI
+ * does not reject requests with HTTP 400 (e.g. a Claude-sized 128000 kept when a
+ * conversation switches models). Legacy and unrecognized names (aliases like
+ * `gemini-flash-latest`) both resolve to the 8K legacy default, so cap those only
+ * at the API-wide maximum.
+ */
+export function capGoogleMaxOutputTokens(maxOutputTokens: number, model: string): number {
+  const modelLimit = googleSettings.maxOutputTokens.reset(model);
+  const limit =
+    modelLimit > googleSettings.maxOutputTokens.default
+      ? modelLimit
+      : googleSettings.maxOutputTokens.max;
+  return maxOutputTokens > limit ? limit : maxOutputTokens;
 }
 
 /**
@@ -794,19 +835,22 @@ export function getGoogleConfig(
    */
   const maxOutputDropped =
     Array.isArray(options.dropParams) && options.dropParams.includes('maxOutputTokens');
+  const resolvedModel = (llmConfig as { model?: string }).model || modelName;
   if (
     !maxOutputDropped &&
     modelOptions?.maxOutputTokens == null &&
     (llmConfig as Record<string, unknown>).maxOutputTokens == null
   ) {
-    const resolvedModel = (llmConfig as { model?: string }).model || modelName;
     (llmConfig as GoogleClientOptions).maxOutputTokens =
       googleSettings.maxOutputTokens.reset(resolvedModel);
   }
 
-  const limits = getGeminiForegroundLimits(llmConfig.model);
-  if (limits && typeof llmConfig.maxOutputTokens === 'number') {
-    llmConfig.maxOutputTokens = Math.min(llmConfig.maxOutputTokens, limits.output);
+  const maxOutputTokens = (llmConfig as GoogleClientOptions).maxOutputTokens;
+  if (typeof maxOutputTokens === 'number') {
+    (llmConfig as GoogleClientOptions).maxOutputTokens = capGoogleMaxOutputTokens(
+      maxOutputTokens,
+      resolvedModel,
+    );
   }
 
   applyGeminiFlashOverrides({

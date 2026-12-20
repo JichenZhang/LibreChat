@@ -3,6 +3,8 @@ import type { TEndpointsConfig } from './types';
 import {
   allowedAddressesSchema,
   agentsEndpointSchema,
+  agentBuilderConfigSchema,
+  AGENT_BUILDER_FIELDS,
   BASE_ONLY_CONFIG_PATHS,
   BASE_ONLY_CONFIG_SECTIONS,
   DEPLOYMENT_ONLY_CONFIG_PATHS,
@@ -14,11 +16,13 @@ import {
   configSchema,
   telemetrySchema,
   chatProjectsConfigSchema,
+  projectFilesEnabled,
   DEFAULT_STEER_ARM_CONFIRMATION_TIMEOUT_MS,
   codeEnvironmentUserConfigSchema,
   interfaceSchema,
   supportsConversationTitleOwnership,
   CODE_ENVIRONMENT_ADMISSION_MAX_MS,
+  resolveCommandAdmissionMs,
   excludedKeys,
   MAX_IDLE_POLLING_INTERVAL_MS,
   DEFAULT_MCP_APP_ADMISSION_REQUESTS_PER_MINUTE,
@@ -31,13 +35,46 @@ import {
   MAX_MCP_APP_PERSISTED_BYTES,
   resolveMCPAppRateLimits,
   resolveMCPAppsPolicy,
+  resolveSkillLearningConfig,
+  resolveMCPFileTransferPolicy,
+  DEFAULT_MCP_FILE_TRANSFER_MAX_FILES,
+  DEFAULT_MCP_FILE_TRANSFER_MAX_FILE_BYTES,
+  DEFAULT_MCP_FILE_TRANSFER_MAX_TOTAL_BYTES,
+  DEFAULT_MODEL_FETCH_TIMEOUT_MS,
+  MAX_MODEL_FETCH_TIMEOUT_MS,
   endpointSchema,
   azureEndpointSchema,
   isTwoFactorPolicyProvider,
   resolveEndpointType,
   webSearchSchema,
   isSafeLinkUrl,
+  DEFAULT_CHANNEL_GATEWAY_POLICY,
+  channelGatewayWirePolicySchema,
 } from './config';
+
+describe('stream runtime reconciliation', () => {
+  it('accepts a startup-only override and defaults the stream block to eight attempts', () => {
+    expect(DEPLOYMENT_ONLY_CONFIG_PATHS['server.streams']).toBe('startup');
+    expect(
+      configSchema.parse({ version: '1.3.18', server: { streams: {} } }).server.streams,
+    ).toEqual({ maxRuntimeReconcileAttempts: 8 });
+    expect(
+      configSchema.parse({
+        version: '1.3.18',
+        server: { streams: { maxRuntimeReconcileAttempts: 2 } },
+      }).server.streams,
+    ).toEqual({ maxRuntimeReconcileAttempts: 2 });
+  });
+
+  it.each([0, 1.5, 33, Infinity, '2'])('rejects an invalid attempt limit %p', (value) => {
+    expect(
+      configSchema.safeParse({
+        version: '1.3.18',
+        server: { streams: { maxRuntimeReconcileAttempts: value } },
+      }).success,
+    ).toBe(false);
+  });
+});
 
 describe('local configuration cache limits', () => {
   it('defaults an explicit block and keeps the policy deployment-only', () => {
@@ -60,6 +97,17 @@ describe('local configuration cache limits', () => {
     },
   );
 
+  it('reads author-order limits from deployment config independently', () => {
+    const config = configSchema.parse({
+      version: '1.3.18',
+      authorOrderCache: { maxBytes: 4096, maxEntries: 2 },
+      configCache: {},
+    });
+    expect(config.authorOrderCache).toEqual({ maxBytes: 4096, maxEntries: 2 });
+    expect(config.configCache?.maxEntries).toBe(1000);
+    expect(DEPLOYMENT_ONLY_CONFIG_PATHS.authorOrderCache).toBe('operator');
+  });
+
   it('accepts explicit positive bounds and rejects unknown settings', () => {
     expect(
       configSchema.parse({ version: '1.3.18', configCache: { maxBytes: 4096, maxEntries: 2 } })
@@ -68,6 +116,37 @@ describe('local configuration cache limits', () => {
     expect(configSchema.safeParse({ version: '1.3.18', configCache: { maxSize: 1 } }).success).toBe(
       false,
     );
+  });
+});
+
+describe('server readiness checks', () => {
+  it('defaults Redis on and OIDC off', () => {
+    expect(configSchema.parse({ version: '1.3.18' }).server.readiness.checks).toEqual({
+      redis: true,
+      oidc: false,
+    });
+  });
+
+  it('allows individual readiness checks to be configured', () => {
+    expect(
+      configSchema.parse({
+        version: '1.3.18',
+        server: { readiness: { checks: { redis: false, oidc: true } } },
+      }).server.readiness.checks,
+    ).toEqual({ redis: false, oidc: true });
+  });
+
+  it('defaults omitted checks and rejects unknown checks', () => {
+    expect(
+      configSchema.parse({ version: '1.3.18', server: { readiness: { checks: { oidc: true } } } })
+        .server.readiness.checks,
+    ).toEqual({ redis: true, oidc: true });
+    expect(
+      configSchema.safeParse({
+        version: '1.3.18',
+        server: { readiness: { checks: { database: true } } },
+      }).success,
+    ).toBe(false);
   });
 });
 
@@ -178,6 +257,49 @@ describe('skill deletion worker config', () => {
   });
 });
 
+describe('agent builder config', () => {
+  it('is absent by default and fills the list defaults when the block is present', () => {
+    expect(agentsEndpointSchema.parse({}).builder).toBeUndefined();
+    expect(agentsEndpointSchema.parse({ builder: { list: {} } }).builder).toEqual({
+      list: { defaultLimit: 20, maxLimit: 50 },
+    });
+    expect(agentBuilderConfigSchema.parse({ list: { maxLimit: 80 } })).toEqual({
+      list: { defaultLimit: 20, maxLimit: 80 },
+    });
+  });
+
+  it('caps an omitted defaultLimit at a smaller maxLimit', () => {
+    expect(agentBuilderConfigSchema.parse({ list: { maxLimit: 10 } })).toEqual({
+      list: { defaultLimit: 10, maxLimit: 10 },
+    });
+  });
+
+  it('accepts a default equal to the maximum', () => {
+    expect(
+      agentBuilderConfigSchema.safeParse({ list: { defaultLimit: 5, maxLimit: 5 } }).success,
+    ).toBe(true);
+  });
+
+  it.each([
+    { defaultLimit: 30, maxLimit: 10 },
+    { defaultLimit: 60 },
+    { defaultLimit: 0 },
+    { maxLimit: 101 },
+    { defaultLimit: 2.5 },
+    { pageSize: 10 },
+  ])('rejects list %p', (list) => {
+    expect(agentBuilderConfigSchema.safeParse({ list }).success).toBe(false);
+  });
+
+  it('reports a default above the maximum on defaultLimit', () => {
+    const result = agentBuilderConfigSchema.safeParse({ list: { defaultLimit: 30, maxLimit: 10 } });
+    expect(result.success === false && result.error.issues[0]?.path).toEqual([
+      'list',
+      'defaultLimit',
+    ]);
+  });
+});
+
 describe('stream keepalive interval', () => {
   it('defaults to 25 seconds and accepts 0 to disable', () => {
     expect(agentsEndpointSchema.parse({}).streamKeepaliveIntervalMs).toBe(25_000);
@@ -188,6 +310,21 @@ describe('stream keepalive interval', () => {
 
   it.each([1, 999])('rejects a sub-second interval of %p ms', (streamKeepaliveIntervalMs) => {
     expect(agentsEndpointSchema.safeParse({ streamKeepaliveIntervalMs }).success).toBe(false);
+  });
+});
+
+describe('Redis generation lease', () => {
+  it('defaults on, accepts overrides, and supports explicit opt-out', () => {
+    expect(agentsEndpointSchema.parse({}).redisGenerationLease).toEqual({
+      ttlMs: 10000,
+      graceMs: 2000,
+    });
+    expect(
+      agentsEndpointSchema.parse({ redisGenerationLease: { ttlMs: 5000 } }).redisGenerationLease,
+    ).toEqual({ ttlMs: 5000, graceMs: 2000 });
+    expect(agentsEndpointSchema.parse({ redisGenerationLease: false }).redisGenerationLease).toBe(
+      false,
+    );
   });
 });
 
@@ -282,6 +419,37 @@ describe('tenant-scoped custom endpoints', () => {
       }).success,
     ).toBe(false);
   });
+
+  describe('custom endpoint model fetch timeout', () => {
+    it.each([1, DEFAULT_MODEL_FETCH_TIMEOUT_MS, 15_000, MAX_MODEL_FETCH_TIMEOUT_MS])(
+      'accepts valid models.fetchTimeoutMs value %j',
+      (fetchTimeoutMs) => {
+        const custom = {
+          ...endpoint,
+          models: { default: ['test-model'], fetch: true, fetchTimeoutMs },
+        };
+        expect(endpointSchema.parse(custom).models.fetchTimeoutMs).toBe(fetchTimeoutMs);
+        expect(
+          configSchema.parse({ version: '1.2.1', endpoints: { custom: [custom] } }).endpoints
+            ?.custom?.[0].models?.fetchTimeoutMs,
+        ).toBe(fetchTimeoutMs);
+      },
+    );
+
+    it.each([-1, 0, 1.5, MAX_MODEL_FETCH_TIMEOUT_MS + 1, Infinity, '15000'])(
+      'rejects invalid models.fetchTimeoutMs value %j',
+      (fetchTimeoutMs) => {
+        const custom = {
+          ...endpoint,
+          models: { default: ['test-model'], fetch: true, fetchTimeoutMs },
+        };
+        expect(endpointSchema.safeParse(custom).success).toBe(false);
+        expect(
+          configSchema.safeParse({ version: '1.2.1', endpoints: { custom: [custom] } }).success,
+        ).toBe(false);
+      },
+    );
+  });
 });
 
 describe('agent model response timeouts', () => {
@@ -314,19 +482,42 @@ describe('agent model response timeouts', () => {
 });
 
 describe('repository instruction configuration', () => {
-  it('defaults optional reads to two seconds and bounds operator overrides', () => {
+  const defaults = {
+    enabled: true,
+    timeoutMs: 2000,
+    maxBytes: 32768,
+    files: ['AGENTS.md', 'CLAUDE.md'],
+  };
+
+  it('defaults to loading either file within the worker cap, and bounds operator overrides', () => {
     expect(agentsEndpointSchema.parse({}).repositoryInstructions).toBeUndefined();
     expect(
       agentsEndpointSchema.parse({ repositoryInstructions: {} }).repositoryInstructions,
-    ).toEqual({ timeoutMs: 2000 });
+    ).toEqual(defaults);
     expect(
-      agentsEndpointSchema.parse({ repositoryInstructions: { timeoutMs: 5000 } })
-        .repositoryInstructions,
-    ).toEqual({ timeoutMs: 5000 });
+      agentsEndpointSchema.parse({
+        repositoryInstructions: {
+          enabled: false,
+          timeoutMs: 5000,
+          maxBytes: 8192,
+          files: ['AGENTS.md'],
+        },
+      }).repositoryInstructions,
+    ).toEqual({ enabled: false, timeoutMs: 5000, maxBytes: 8192, files: ['AGENTS.md'] });
     for (const timeoutMs of [0, 99, 30_001, 1.5]) {
       expect(
         agentsEndpointSchema.safeParse({ repositoryInstructions: { timeoutMs } }).success,
       ).toBe(false);
+    }
+    for (const maxBytes of [1023, 32769, 2048.5]) {
+      expect(agentsEndpointSchema.safeParse({ repositoryInstructions: { maxBytes } }).success).toBe(
+        false,
+      );
+    }
+    for (const files of [[], ['README.md'], 'AGENTS.md']) {
+      expect(agentsEndpointSchema.safeParse({ repositoryInstructions: { files } }).success).toBe(
+        false,
+      );
     }
   });
 });
@@ -417,6 +608,129 @@ describe('steer escalation confirmation timeout', () => {
   });
 });
 
+describe('agent builder configuration', () => {
+  const parse = (builder: unknown) =>
+    configSchema.safeParse({ version: '1.0.0', endpoints: { agents: { builder } } });
+  const issuePaths = (builder: unknown) => {
+    const result = parse(builder);
+    return result.success ? [] : [...new Set(result.error.issues.map((i) => i.path.join('.')))];
+  };
+
+  it('has no block by default, which offers no write operation', () => {
+    expect(agentsEndpointSchema.parse({}).builder).toBeUndefined();
+    expect(agentsEndpointSchema.parse({ builder: {} }).builder).toEqual({});
+  });
+
+  it('accepts a create operation that lists provider and model', () => {
+    const result = parse({ create: { fields: ['name', 'provider', 'model', 'tools'] } });
+    expect(result.success).toBe(true);
+    expect(result.data?.endpoints?.agents?.builder).toEqual({
+      create: { fields: ['name', 'provider', 'model', 'tools'] },
+    });
+  });
+
+  it('accepts create next to list in the same block', () => {
+    const result = parse({ list: { maxLimit: 10 }, create: { fields: ['provider', 'model'] } });
+    expect(result.data?.endpoints?.agents?.builder).toEqual({
+      list: { defaultLimit: 10, maxLimit: 10 },
+      create: { fields: ['provider', 'model'] },
+    });
+  });
+
+  it('rejects a field name the code does not know', () => {
+    expect(issuePaths({ create: { fields: ['provider', 'model', 'avatar'] } })).toEqual([
+      'endpoints.agents.builder.create.fields.2',
+    ]);
+  });
+
+  it('rejects create.fields without provider and model', () => {
+    expect(issuePaths({ create: { fields: ['name', 'model'] } })).toEqual([
+      'endpoints.agents.builder.create.fields',
+    ]);
+    expect(issuePaths({ create: { fields: ['name', 'provider'] } })).toEqual([
+      'endpoints.agents.builder.create.fields',
+    ]);
+  });
+
+  it('requires fields for a listed operation', () => {
+    expect(issuePaths({ create: {} })).toEqual(['endpoints.agents.builder.create.fields']);
+    expect(issuePaths({ create: { fields: [] } })).toEqual([
+      'endpoints.agents.builder.create.fields',
+    ]);
+  });
+
+  it('accepts an update operation with any known fields and requires its fields', () => {
+    const result = parse({ update: { fields: ['description', 'tools'] } });
+    expect(result.success).toBe(true);
+    expect(result.data?.endpoints?.agents?.builder).toEqual({
+      update: { fields: ['description', 'tools'] },
+    });
+    expect(issuePaths({ update: {} })).toEqual(['endpoints.agents.builder.update.fields']);
+    expect(issuePaths({ update: { fields: [] } })).toEqual([
+      'endpoints.agents.builder.update.fields',
+    ]);
+    expect(issuePaths({ update: { fields: ['description', 'avatar'] } })).toEqual([
+      'endpoints.agents.builder.update.fields.1',
+    ]);
+  });
+
+  it('rejects an operation or option it does not know', () => {
+    expect(parse({ delete: { fields: ['name'] } }).success).toBe(false);
+    expect(parse({ create: { fields: ['provider', 'model'], all: true } }).success).toBe(false);
+  });
+
+  it('knows exactly the documented fields', () => {
+    expect(AGENT_BUILDER_FIELDS).toEqual([
+      'name',
+      'description',
+      'instructions',
+      'provider',
+      'model',
+      'tools',
+    ]);
+  });
+});
+
+describe('session read budgets', () => {
+  const parse = (sessionReadBudgets: unknown) =>
+    configSchema.safeParse({ version: '1.3.0', endpoints: { agents: { sessionReadBudgets } } });
+
+  it('keeps the switch off and resolves omitted fields to the original budgets', () => {
+    expect(parse(undefined).data?.endpoints?.agents).toMatchObject({ sessionReads: false });
+    expect(parse({}).data?.endpoints?.agents?.sessionReadBudgets).toEqual({
+      timeoutMs: 2000,
+      ledgerRows: 500,
+      excerptChars: 1600,
+      excerptParts: 16,
+    });
+    expect(
+      parse({ timeoutMs: 10_000, ledgerRows: 1, excerptParts: 2 }).data?.endpoints?.agents
+        ?.sessionReadBudgets,
+    ).toEqual({
+      timeoutMs: 10_000,
+      ledgerRows: 1,
+      excerptChars: 1600,
+      excerptParts: 2,
+    });
+  });
+
+  it.each([
+    ['timeoutMs', 99],
+    ['timeoutMs', 10_001],
+    ['timeoutMs', '2000'],
+    ['ledgerRows', 0],
+    ['ledgerRows', 501],
+    ['ledgerRows', 1.5],
+    ['excerptChars', 0],
+    ['excerptChars', 1601],
+    ['excerptParts', 0],
+    ['excerptParts', 17],
+    ['unknown', 1],
+  ])('rejects %s = %p', (key, value) => {
+    expect(parse({ [key]: value }).success).toBe(false);
+  });
+});
+
 describe('linked instructions configuration', () => {
   it('defaults optional reads and the native cache TTL, and bounds operator overrides', () => {
     expect(agentsEndpointSchema.parse({}).linkedInstructions).toBeUndefined();
@@ -475,6 +789,45 @@ describe('ask user retained answers', () => {
           .success,
       ).toBe(false);
     }
+  });
+});
+
+describe('skill learning configuration', () => {
+  it('is off, with the planned limits, until an operator sets it', () => {
+    expect(agentsEndpointSchema.parse({}).skills).toBeUndefined();
+    expect(resolveSkillLearningConfig(undefined)).toEqual({
+      enabled: false,
+      maxMode: 'review',
+      requireReviewForModelEdits: false,
+      maxAutomaticEditsPerTurn: 2,
+      maxAutomaticEditsPerSkillPerDay: 5,
+      maxGrowthChars: 2000,
+      trustedTools: [],
+      revisions: { retentionDays: 90, maxPerSkill: 20 },
+    });
+  });
+
+  it('keeps what the operator sets, defaults the rest, and takes no ceiling of off', () => {
+    const { skills } = agentsEndpointSchema.parse({
+      skills: {
+        learning: {
+          enabled: true,
+          maxMode: 'review',
+          trustedTools: ['internal_search'],
+          revisions: { maxPerSkill: 5 },
+        },
+      },
+    });
+    expect(resolveSkillLearningConfig(skills?.learning)).toMatchObject({
+      enabled: true,
+      maxMode: 'review',
+      maxAutomaticEditsPerTurn: 2,
+      trustedTools: ['internal_search'],
+      revisions: { retentionDays: 90, maxPerSkill: 5 },
+    });
+    expect(
+      agentsEndpointSchema.safeParse({ skills: { learning: { maxMode: 'off' } } }).success,
+    ).toBe(false);
   });
 });
 
@@ -1146,6 +1499,31 @@ describe('attached code environment user config schema', () => {
     }
   });
 
+  it.each([
+    [Infinity, 10_000],
+    [20_000, 10_000],
+    [40_000, 10_000],
+    [125_000, 31_250],
+    [240_000, 60_000],
+    [330_000, 60_000],
+  ])('derives an omitted admission reserve from a %s ms budget as %i ms', (budgetMs, expected) => {
+    expect(resolveCommandAdmissionMs(budgetMs)).toBe(expected);
+  });
+
+  it('keeps an explicit admission reserve regardless of the budget', () => {
+    expect(resolveCommandAdmissionMs(240_000, 10_000)).toBe(10_000);
+    expect(resolveCommandAdmissionMs(30_000, 15_000)).toBe(15_000);
+  });
+
+  it.each([20_001, 30_000, 40_001, 70_000, 125_000, 240_000, 610_000])(
+    'never rejects a %i ms run budget that the former fixed reserve accepted',
+    (maxRunTimeoutMs) => {
+      expect(
+        codeEnvironmentUserConfigSchema.safeParse({ limits: { maxRunTimeoutMs } }).success,
+      ).toBe(true);
+    },
+  );
+
   it('allows a command reserve without a request budget (the legacy per-attempt path)', () => {
     expect(
       codeEnvironmentUserConfigSchema.parse({ limits: { minCommandAdmissionMs: 300_000 } }),
@@ -1624,6 +2002,9 @@ describe('agent events config', () => {
     ['an excerpt under 16 characters', { limits: { excerpt: 15 } }],
     ['an excerpt over 65,536 characters', { limits: { excerpt: 65_537 } }],
     ['a fractional excerpt', { limits: { excerpt: 100.5 } }],
+    ['a Linear session prompt under 16 characters', { limits: { linearSessionPrompt: 15 } }],
+    ['a Linear session prompt over 65,536 characters', { limits: { linearSessionPrompt: 65_537 } }],
+    ['a fractional Linear session prompt limit', { limits: { linearSessionPrompt: 100.5 } }],
     ['a fan-out of zero', { limits: { fanout: 0 } }],
     ['a fan-out over 100', { limits: { fanout: 101 } }],
     ['a switch that is not a boolean', { enabled: 'yes' }],
@@ -1685,6 +2066,16 @@ describe('agent events config', () => {
     expect(parse(events).success).toBe(true);
   });
 
+  it.each([16, 65_536])(
+    'keeps a Linear session prompt limit of %s characters',
+    (linearSessionPrompt) => {
+      const result = parse({ limits: { linearSessionPrompt } });
+      expect(result.success && result.data.endpoints?.agents?.events?.limits).toEqual({
+        linearSessionPrompt,
+      });
+    },
+  );
+
   it('keeps the most runs a history request may ask for, and none where it is unset', () => {
     const set = parse({ enabled: true, runs: { listed: 50 } });
     expect(set.success && set.data.endpoints?.agents?.events?.runs).toEqual({ listed: 50 });
@@ -1721,6 +2112,21 @@ describe('agent events config', () => {
 });
 
 describe('agent background completion batch config', () => {
+  it.each([
+    [0, true],
+    [30_000, true],
+    [-1, false],
+    [30_001, false],
+    [1.5, false],
+  ])('validates a completion settle window of %i ms', (completionSettleMs, valid) => {
+    expect(
+      configSchema.safeParse({
+        version: '1.0',
+        endpoints: { agents: { backgroundTasks: { completionSettleMs } } },
+      }).success,
+    ).toBe(valid);
+  });
+
   it('defaults and bounds automatic completion coalescing', () => {
     const defaults = configSchema.parse({
       version: '1.0',
@@ -1750,6 +2156,23 @@ describe('agent background completion batch config', () => {
       ).toBe(false);
     }
   });
+});
+
+it('bounds the configurable background completion append traversal', () => {
+  for (const [completionAppendMaxTurns, success] of [
+    [1, true],
+    [32, true],
+    [0, false],
+    [33, false],
+    [1.5, false],
+  ] as const) {
+    expect(
+      configSchema.safeParse({
+        version: '1.0',
+        endpoints: { agents: { backgroundTasks: { completionAppendMaxTurns } } },
+      }).success,
+    ).toBe(success);
+  }
 });
 
 describe('agent event runtime config', () => {
@@ -1865,12 +2288,14 @@ describe('agent background task config', () => {
       return;
     }
     expect(result.data.endpoints?.agents?.backgroundTasks).toEqual({
+      completionSettleMs: 10_000,
       completionResultBatchSize: 8,
       completionReceiptBatching: true,
       completionWakeups: true,
       completionResultMaxChars: 24 * 1024,
       ordinaryToolCancellation: false,
       shutdownInterruptGraceMs: 5_000,
+      maxWaitMs: 300_000,
     });
   });
 
@@ -1885,12 +2310,14 @@ describe('agent background task config', () => {
       return;
     }
     expect(result.data.endpoints?.agents?.backgroundTasks).toEqual({
+      completionSettleMs: 10_000,
       completionResultBatchSize: 8,
       completionReceiptBatching: true,
       completionWakeups: false,
       completionResultMaxChars: 24 * 1024,
       ordinaryToolCancellation: false,
       shutdownInterruptGraceMs: 5_000,
+      maxWaitMs: 300_000,
     });
   });
 
@@ -1905,12 +2332,14 @@ describe('agent background task config', () => {
       return;
     }
     expect(result.data.endpoints?.agents?.backgroundTasks).toEqual({
+      completionSettleMs: 10_000,
       completionResultBatchSize: 8,
       completionReceiptBatching: true,
       completionWakeups: true,
       completionResultMaxChars: 24 * 1024,
       ordinaryToolCancellation: true,
       shutdownInterruptGraceMs: 5_000,
+      maxWaitMs: 300_000,
     });
   });
 
@@ -1931,6 +2360,28 @@ describe('agent background task config', () => {
       configSchema.safeParse({
         version: '1.0',
         endpoints: { agents: { backgroundTasks: { shutdownInterruptGraceMs: graceMs } } },
+      }).success,
+    ).toBe(false);
+  });
+
+  it('accepts a bounded background wait, including zero to disable it', () => {
+    for (const maxWaitMs of [0, 120_000, 300_000]) {
+      const result = configSchema.safeParse({
+        version: '1.0',
+        endpoints: { agents: { backgroundTasks: { maxWaitMs } } },
+      });
+      expect(result.success).toBe(true);
+      if (result.success) {
+        expect(result.data.endpoints?.agents?.backgroundTasks?.maxWaitMs).toBe(maxWaitMs);
+      }
+    }
+  });
+
+  it.each([-1, 300_001, 1.5])('rejects an unsafe background wait: %s', (maxWaitMs) => {
+    expect(
+      configSchema.safeParse({
+        version: '1.0',
+        endpoints: { agents: { backgroundTasks: { maxWaitMs } } },
       }).success,
     ).toBe(false);
   });
@@ -1966,6 +2417,19 @@ describe('speech.tts.cacheMaxEntries', () => {
   it.each([-1, 0.5])('rejects an invalid entry limit of %s', (cacheMaxEntries) => {
     expect(
       configSchema.safeParse({ version: '1.0', speech: { tts: { cacheMaxEntries } } }).success,
+    ).toBe(false);
+  });
+});
+
+describe('speech.tts.prefetchChunks', () => {
+  it.each([1, 4, 32])('preserves a prefetch concurrency of %i', (prefetchChunks) => {
+    const config = configSchema.parse({ version: '1.0', speech: { tts: { prefetchChunks } } });
+    expect(config.speech?.tts?.prefetchChunks).toBe(prefetchChunks);
+  });
+
+  it.each([0, -1, 1.5, 33])('rejects an invalid prefetch concurrency of %s', (prefetchChunks) => {
+    expect(
+      configSchema.safeParse({ version: '1.0', speech: { tts: { prefetchChunks } } }).success,
     ).toBe(false);
   });
 });
@@ -2690,6 +3154,18 @@ describe('allowedAddressesSchema', () => {
 });
 
 describe('webSearchSchema', () => {
+  it('accepts a reranker timeout within the Node timer range and rejects invalid values', () => {
+    expect(webSearchSchema.parse({ rerankerTimeout: 30000 }).rerankerTimeout).toBe(30000);
+    expect(webSearchSchema.parse({ rerankerTimeout: 2_147_483_647 }).rerankerTimeout).toBe(
+      2_147_483_647,
+    );
+    expect(webSearchSchema.parse({}).rerankerTimeout).toBeUndefined();
+    expect(() => webSearchSchema.parse({ rerankerTimeout: 0 })).toThrow();
+    expect(() => webSearchSchema.parse({ rerankerTimeout: -1 })).toThrow();
+    expect(() => webSearchSchema.parse({ rerankerTimeout: 1.5 })).toThrow();
+    expect(() => webSearchSchema.parse({ rerankerTimeout: 2_147_483_648 })).toThrow();
+  });
+
   it('accepts Tavily string modes for answer and raw content options', () => {
     const result = webSearchSchema.parse({
       tavilySearchOptions: {
@@ -2997,7 +3473,12 @@ describe('MCP Apps configuration', () => {
           maxAdmissionRequestsPerMinute: 480,
           maxActiveViews: 7,
           maxActionPreviewChars: 32768,
-          operationLimits: { maxBytes: 6 * 1024 * 1024, timeoutMs: 45_000, maxActive: 8 },
+          operationLimits: {
+            maxBytes: 6 * 1024 * 1024,
+            timeoutMs: 45_000,
+            maxActive: 8,
+            maxActivePerUser: 3,
+          },
           url: 'https://mcp-sandbox.example.com/api/mcp/sandbox',
         },
       }).mcpAppSandbox,
@@ -3009,7 +3490,12 @@ describe('MCP Apps configuration', () => {
       maxAdmissionRequestsPerMinute: 480,
       maxActiveViews: 7,
       maxActionPreviewChars: 32768,
-      operationLimits: { maxBytes: 6 * 1024 * 1024, timeoutMs: 45_000, maxActive: 8 },
+      operationLimits: {
+        maxBytes: 6 * 1024 * 1024,
+        timeoutMs: 45_000,
+        maxActive: 8,
+        maxActivePerUser: 3,
+      },
       url: 'https://mcp-sandbox.example.com/api/mcp/sandbox',
     });
     for (const mcpAppSandbox of [
@@ -3038,6 +3524,8 @@ describe('MCP Apps configuration', () => {
       { operationLimits: { timeoutMs: 10 * 60_000 + 1 } },
       { operationLimits: { maxActive: 0 } },
       { operationLimits: { maxActive: 257 } },
+      { operationLimits: { maxActivePerUser: 0 } },
+      { operationLimits: { maxActivePerUser: 257 } },
       { url: '/api/mcp/sandbox' },
       { url: 'ftp://mcp-sandbox.example.com/api/mcp/sandbox' },
     ]) {
@@ -3099,6 +3587,43 @@ describe('MCP Apps configuration', () => {
         mcpApps: { resourcesPerMinute: 2, toolCallsPerMinute: 3 },
       }),
     ).toEqual({ resourcesPerMinute: 2, toolCallsPerMinute: 3 });
+  });
+
+  it('defaults mcpSettings.fileTransfer to disabled and applies per-server narrowing', () => {
+    expect(configSchema.parse({ version: '1.2.1' }).mcpSettings?.fileTransfer).toBeUndefined();
+    expect(
+      configSchema.parse({ version: '1.2.1', mcpSettings: { fileTransfer: {} } }).mcpSettings
+        ?.fileTransfer,
+    ).toEqual({
+      enabled: false,
+      maxFiles: DEFAULT_MCP_FILE_TRANSFER_MAX_FILES,
+      maxFileBytes: DEFAULT_MCP_FILE_TRANSFER_MAX_FILE_BYTES,
+      maxTotalBytes: DEFAULT_MCP_FILE_TRANSFER_MAX_TOTAL_BYTES,
+    });
+
+    expect(resolveMCPFileTransferPolicy(undefined, { enabled: true }).enabled).toBe(false);
+    expect(resolveMCPFileTransferPolicy({ enabled: true }, { enabled: false }).enabled).toBe(false);
+    expect(
+      resolveMCPFileTransferPolicy(
+        {
+          enabled: true,
+          maxFiles: 4,
+          maxFileBytes: 1024,
+          maxTotalBytes: 4096,
+          allowedMimeTypes: ['Application/PDF; charset=binary', 'text/csv'],
+        },
+        {
+          enabled: true,
+          allowedMimeTypes: ['application/pdf', 'application/zip'],
+        },
+      ),
+    ).toEqual({
+      enabled: true,
+      maxFiles: 4,
+      maxFileBytes: 1024,
+      maxTotalBytes: 4096,
+      allowedMimeTypes: ['application/pdf'],
+    });
   });
 
   it.each([0, -1, 1.5])('rejects invalid App resource request limits: %s', (value) => {
@@ -3222,6 +3747,48 @@ describe('interface theme config', () => {
       false,
     );
     expect(chatProjectsConfigSchema.safeParse({ maxDescriptionLength: 10001 }).success).toBe(false);
+  });
+
+  it('accepts 0 to turn instructions or descriptions off, and nothing below it', () => {
+    const off = chatProjectsConfigSchema.parse({
+      maxInstructionsLength: 0,
+      maxDescriptionLength: 0,
+    });
+    expect(off).toMatchObject({ maxInstructionsLength: 0, maxDescriptionLength: 0 });
+    expect(chatProjectsConfigSchema.safeParse({ maxInstructionsLength: -1 }).success).toBe(false);
+    expect(chatProjectsConfigSchema.safeParse({ maxDescriptionLength: -1 }).success).toBe(false);
+  });
+
+  it('takes project file controls and refuses unknown keys or bad patterns', () => {
+    const files = {
+      enabled: false,
+      fileSizeLimit: 10,
+      totalSizeLimit: 50,
+      supportedMimeTypes: ['^application/pdf$'],
+    };
+    expect(chatProjectsConfigSchema.parse({ files, maxFiles: 0 })).toMatchObject({
+      files,
+      maxFiles: 0,
+    });
+    expect(chatProjectsConfigSchema.safeParse({ files: { maxFiles: 1 } }).success).toBe(false);
+    expect(chatProjectsConfigSchema.safeParse({ files: { fileSizeLimit: 0 } }).success).toBe(false);
+    expect(
+      chatProjectsConfigSchema.safeParse({ files: { supportedMimeTypes: ['(unclosed'] } }).success,
+    ).toBe(false);
+  });
+
+  it('turns project files off with files.enabled false or maxFiles 0', () => {
+    expect(projectFilesEnabled(undefined)).toBe(true);
+    expect(projectFilesEnabled({ maxFiles: 50 })).toBe(true);
+    expect(projectFilesEnabled({ maxFiles: 0 })).toBe(false);
+    expect(projectFilesEnabled({ files: { enabled: false } })).toBe(false);
+  });
+
+  it('leaves maxProjectsPerUser unset by default and bounds it when set', () => {
+    expect(chatProjectsConfigSchema.parse({}).maxProjectsPerUser).toBeUndefined();
+    expect(chatProjectsConfigSchema.parse({ maxProjectsPerUser: 20 }).maxProjectsPerUser).toBe(20);
+    expect(chatProjectsConfigSchema.safeParse({ maxProjectsPerUser: 0 }).success).toBe(false);
+    expect(chatProjectsConfigSchema.safeParse({ maxProjectsPerUser: 10001 }).success).toBe(false);
   });
 });
 
@@ -3508,6 +4075,15 @@ it.each([{ baseMs: 1 }, { maxMs: 600001 }, { baseMs: 1000, maxMs: 500 }])(
   },
 );
 
+describe('conversation playground', () => {
+  it('is on unless the deployment turns it off', () => {
+    expect(interfaceSchema.parse(undefined).playground).toBe(true);
+    expect(interfaceSchema.parse({}).playground).toBe(true);
+    expect(interfaceSchema.parse({ playground: false }).playground).toBe(false);
+    expect(interfaceSchema.safeParse({ playground: 'true' }).success).toBe(false);
+  });
+});
+
 describe('conversation title ownership rollout', () => {
   it('defaults running rename on when the option is omitted', () => {
     expect(interfaceSchema.parse({}).runningChatRename).toBe(true);
@@ -3532,6 +4108,21 @@ describe('conversation title ownership rollout', () => {
         interface: { runningChatRename: true },
       }),
     ).toBe(true);
+  });
+});
+
+describe('MCP server contact interface option', () => {
+  it('leaves contact display unset by default', () => {
+    expect(interfaceSchema.parse({}).mcpServers?.contacts).toBeUndefined();
+    expect(
+      interfaceSchema.parse({ mcpServers: { use: true } }).mcpServers?.contacts,
+    ).toBeUndefined();
+  });
+
+  it('lets a deployment enable contact display under mcpServers', () => {
+    expect(interfaceSchema.parse({ mcpServers: { contacts: true } }).mcpServers?.contacts).toBe(
+      true,
+    );
   });
 });
 
@@ -3635,13 +4226,15 @@ describe('agent recursion limits', () => {
 });
 
 describe('DEPLOYMENT_ONLY_CONFIG_PATHS', () => {
-  type Node = { _def: { typeName?: string; innerType?: Node; schema?: Node }; shape?: unknown };
+  type Node = { _def: { innerType?: Node; schema?: Node; out?: Node }; shape?: unknown };
 
-  /** The object schema beneath optional, default and refinement wrappers. */
+  /** The output object beneath optional, default and preprocessing wrappers. */
   function unwrap(node: Node): Node {
     let current = node;
-    while (current._def.innerType ?? current._def.schema) {
-      current = (current._def.innerType ?? current._def.schema) as Node;
+    let inner = current._def.innerType ?? current._def.schema ?? current._def.out;
+    while (inner) {
+      current = inner;
+      inner = current._def.innerType ?? current._def.schema ?? current._def.out;
     }
     return current;
   }
@@ -3688,8 +4281,24 @@ describe('DEPLOYMENT_ONLY_CONFIG_PATHS', () => {
       'endpoints.agents.eventDriven': 'startup',
       'interface.colorModeFromUrl': 'startup',
       'fileConfig.skills.deletionCleanupConcurrency': 'operator',
+      'fileConfig.remoteDocumentOrigins': 'operator',
       'endpoints.agents.managementApi': 'operator',
     });
+  });
+
+  it('keeps the initial administrator lease settings deployment-only and bounded', () => {
+    expect(DEPLOYMENT_ONLY_CONFIG_PATHS['registration.bootstrap']).toBe('operator');
+    expect(
+      configSchema.parse({ version: '1.3.18', registration: { bootstrap: {} } }).registration
+        .bootstrap,
+    ).toEqual({
+      waitMs: 12_000,
+      indexBuildWaitMs: 8_000,
+    });
+    expect(
+      configSchema.safeParse({ version: '1.3.18', registration: { bootstrap: { waitMs: 60_001 } } })
+        .success,
+    ).toBe(false);
   });
 
   it('overlaps neither the base-only sections nor the base-only paths', () => {
@@ -3792,6 +4401,22 @@ describe('channel storage work limit', () => {
   });
 });
 
+describe('channel link listing configuration', () => {
+  it('defaults page and summary bounds when links is absent', () => {
+    expect(agentsEndpointSchema.parse({ channels: {} }).channels?.links).toEqual({
+      pageSize: 20,
+      summaryScanLimit: 200,
+      snapshotLimit: 10_000,
+    });
+  });
+  it.each([{ pageSize: 51 }, { summaryScanLimit: 0 }, { extra: true }])(
+    'rejects invalid link bounds %p',
+    (links) => {
+      expect(agentsEndpointSchema.safeParse({ channels: { links } }).success).toBe(false);
+    },
+  );
+});
+
 describe('channel erasure configuration', () => {
   it('defaults cleanup batches and exposes a deployment override', () => {
     expect(agentsEndpointSchema.parse({ channels: {} }).channels?.erasureBatchSize).toBe(250);
@@ -3815,6 +4440,7 @@ describe('complete channel operator configuration', () => {
       lifecycleReactions: false,
       signatureToleranceSeconds: 300,
       socketReconnectDelayMs: 5000,
+      workerConcurrency: 16,
     });
     expect(
       configSchema.parse({
@@ -3828,6 +4454,7 @@ describe('complete channel operator configuration', () => {
               lifecycleReactions: true,
               signatureToleranceSeconds: 60,
               socketReconnectDelayMs: 100,
+              workerConcurrency: 1,
             },
           },
         },
@@ -3838,13 +4465,23 @@ describe('complete channel operator configuration', () => {
       lifecycleReactions: true,
       signatureToleranceSeconds: 60,
       socketReconnectDelayMs: 100,
+      workerConcurrency: 1,
     });
+  });
+  it('reads the gateway policy of a server that does not send its worker concurrency', () => {
+    const { workerConcurrency: _, ...older } = DEFAULT_CHANNEL_GATEWAY_POLICY;
+    expect(channelGatewayWirePolicySchema.parse({ ...older, version: 1 }).workerConcurrency).toBe(
+      16,
+    );
   });
   it.each([
     { socketReconnectDelayMs: 99 },
     { socketReconnectDelayMs: 60001 },
     { socketReconnectDelayMs: 100.5 },
     { socketReconnectDelayMs: '5000' },
+    { workerConcurrency: 0 },
+    { workerConcurrency: 65 },
+    { workerConcurrency: 1.5 },
     { nativeSessions: 'true' },
     { lifecycleReactions: 'false' },
     { signatureToleranceSeconds: 0 },
@@ -3852,6 +4489,13 @@ describe('complete channel operator configuration', () => {
     { signatureToleranceSeconds: 1.5 },
   ])('rejects malformed shared gateway policy %p', (channels) => {
     expect(agentsEndpointSchema.safeParse({ channels }).success).toBe(false);
+  });
+  it('opts shared Slack message webhooks in explicitly', () => {
+    const parse = (slackApp: object) =>
+      agentsEndpointSchema.parse({ channels: { slackApp } }).channels?.slackApp;
+    expect(parse({})?.messageAdapter).toBe(false);
+    expect(parse({ messageAdapter: true })?.messageAdapter).toBe(true);
+    expect(() => parse({ messageAdapter: 'true' })).toThrow();
   });
   it('keeps channel execution disabled by default and accepts explicit enablement with runtime limits', () => {
     expect(agentsEndpointSchema.parse({ channels: {} }).channels?.enabled).toBe(false);
@@ -4054,4 +4698,144 @@ describe('two-factor credential lifetimes', () => {
       );
     }
   });
+});
+
+describe('custom endpoint freeOfCharge schema', () => {
+  const baseEndpoint = {
+    name: 'LocalOllama',
+    apiKey: 'ollama',
+    baseURL: 'http://localhost:11434/v1',
+    models: { default: ['llama3'] },
+  };
+
+  it('accepts freeOfCharge when true, false, or omitted', () => {
+    expect(endpointSchema.parse({ ...baseEndpoint, freeOfCharge: true }).freeOfCharge).toBe(true);
+    expect(endpointSchema.parse({ ...baseEndpoint, freeOfCharge: false }).freeOfCharge).toBe(false);
+    expect(endpointSchema.parse(baseEndpoint).freeOfCharge).toBeUndefined();
+  });
+
+  it('rejects non-boolean freeOfCharge values', () => {
+    for (const invalid of ['true', 1, null]) {
+      expect(endpointSchema.safeParse({ ...baseEndpoint, freeOfCharge: invalid }).success).toBe(
+        false,
+      );
+    }
+  });
+});
+
+describe('speech.stt.openai language and extraParams schema', () => {
+  const baseOpenAI = {
+    apiKey: 'sk-test',
+    model: 'whisper-1',
+  };
+
+  const parseOpenAI = (overrides: Record<string, unknown> = {}) =>
+    configSchema.safeParse({
+      version: '1.0',
+      speech: {
+        stt: {
+          openai: { ...baseOpenAI, ...overrides },
+        },
+      },
+    });
+
+  it('works without optional language and extraParams fields', () => {
+    const result = parseOpenAI();
+    expect(result.success).toBe(true);
+    if (result.success) {
+      expect(result.data.speech?.stt?.openai?.language).toBeUndefined();
+      expect(result.data.speech?.stt?.openai?.extraParams).toBeUndefined();
+    }
+  });
+
+  it.each(['pl', 'en', 'en-us', 'en-US', 'EN-US', 'pt-br', 'zh-CN'])(
+    'accepts valid language code %p',
+    (language) => {
+      const result = parseOpenAI({ language });
+      expect(result.success).toBe(true);
+      if (result.success) {
+        expect(result.data.speech?.stt?.openai?.language).toBe(language);
+      }
+    },
+  );
+
+  it.each(['', ' ', 'Polish', 'xyz123', 'e', 'en_US', 'en-USA', 'en-US-x', '12'])(
+    'rejects invalid language code %p',
+    (language) => {
+      expect(parseOpenAI({ language }).success).toBe(false);
+    },
+  );
+
+  it('accepts primitive string, finite number, and boolean extraParams including falsy values', () => {
+    const extraParams = {
+      vad_filter: true,
+      word_timestamps: false,
+      beam_size: 5,
+      temperature: 0,
+      prompt: '',
+      hotwords: 'LibreChat',
+    };
+    const result = parseOpenAI({ extraParams });
+    expect(result.success).toBe(true);
+    if (result.success) {
+      expect(result.data.speech?.stt?.openai?.extraParams).toEqual(extraParams);
+    }
+  });
+
+  it.each([
+    { desc: 'null value', extraParams: { bad: null } },
+    { desc: 'nested object', extraParams: { nested: { a: 1 } } },
+    { desc: 'array value', extraParams: { list: ['a'] } },
+    { desc: 'Infinity value', extraParams: { temp: Number.POSITIVE_INFINITY } },
+    { desc: 'NaN value', extraParams: { temp: Number.NaN } },
+    { desc: 'empty key', extraParams: { '': 'value' } },
+  ])('rejects extraParams with $desc', ({ extraParams }) => {
+    expect(parseOpenAI({ extraParams }).success).toBe(false);
+  });
+
+  it.each(['file', 'model', 'language', 'stream', 'response_format', 'constructor', 'prototype'])(
+    'rejects reserved extraParams key %p',
+    (key) => {
+      expect(parseOpenAI({ extraParams: { [key]: 'bad', vad_filter: true } }).success).toBe(false);
+    },
+  );
+
+  it('strips __proto__ as an own key in extraParams without polluting Object.prototype', () => {
+    const extraParams = JSON.parse('{"__proto__":"bad","vad_filter":true}');
+    const result = parseOpenAI({ extraParams });
+    expect(result.success).toBe(true);
+    if (result.success) {
+      const parsed = result.data.speech?.stt?.openai?.extraParams;
+      expect(parsed).toEqual({ vad_filter: true });
+      expect(Object.prototype.hasOwnProperty.call(parsed, '__proto__')).toBe(false);
+    }
+  });
+
+  it('does not include language or extraParams on azureOpenAI schema', () => {
+    const result = configSchema.safeParse({
+      version: '1.0',
+      speech: {
+        stt: {
+          azureOpenAI: {
+            instanceName: 'inst',
+            apiKey: 'sk-test',
+            deploymentName: 'dep',
+            apiVersion: '2024-02-01',
+            language: 'pl',
+            extraParams: { vad_filter: true },
+          },
+        },
+      },
+    });
+    expect(result.success).toBe(true);
+    if (result.success) {
+      expect(result.data.speech?.stt?.azureOpenAI).not.toHaveProperty('language');
+      expect(result.data.speech?.stt?.azureOpenAI).not.toHaveProperty('extraParams');
+    }
+  });
+});
+
+it('requires an explicit opt-in for session sends', () => {
+  expect(agentsEndpointSchema.parse({}).sessionSend).toBe(false);
+  expect(agentsEndpointSchema.parse({ sessionSend: true }).sessionSend).toBe(true);
 });

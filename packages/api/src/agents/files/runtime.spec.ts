@@ -143,6 +143,22 @@ async function create(
 describe('run file SDK bridge', () => {
   beforeEach(() => jest.clearAllMocks());
 
+  it('keeps Help isolated from file, watch and conversation tools', async () => {
+    const session = makeSession();
+    const config = await create(session, [agent('parent')], {
+      hitlCapable: true,
+      approvalCard: true,
+      gardenHelp: { instructions: 'Help', tools: [{ name: 'help_submit_feedback' }] },
+      watch: { agentId: 'parent', tools: [{ name: 'watch' }] },
+      sessionReads: { agentId: 'parent', tools: [{ name: 'list_sessions' }] },
+      appConfig: { endpoints: { agents: { sessionReads: true } } },
+    } as Partial<Parameters<typeof createRun>[0]>);
+    expect(session.activate).not.toHaveBeenCalled();
+    expect(config.graphConfig.agents[0].graphTools?.map(({ name }) => name)).toEqual([
+      'help_submit_feedback',
+    ]);
+  });
+
   it('registers callable tools on parent and explicit children only for an active session', async () => {
     const session = makeSession();
     const config = await create(session, [

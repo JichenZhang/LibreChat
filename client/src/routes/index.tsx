@@ -1,4 +1,4 @@
-import { createBrowserRouter, Navigate, Outlet } from 'react-router-dom';
+import { createBrowserRouter, matchRoutes, Navigate, Outlet } from 'react-router-dom';
 import {
   Login,
   VerifyEmail,
@@ -12,6 +12,8 @@ import { OAuthSuccess, OAuthError } from '~/components/OAuth';
 import { AuthContextProvider } from '~/hooks/AuthContext';
 import { importWithRecovery } from '~/lib/assets/lazy';
 import RouteErrorBoundary from './RouteErrorBoundary';
+import { stage } from '~/components/Events/pending';
+import SettingsRedirect from './SettingsRedirect';
 import ChannelLinkRoute from './ChannelLinkRoute';
 import StartupLayout from './Layouts/Startup';
 import { codeSetupRoute } from './CodeSetup';
@@ -21,6 +23,7 @@ import WithRum from '~/lib/rum/WithRum';
 import ShareEntry from './ShareEntry';
 import ChatRoute from './ChatRoute';
 import HelpRoute from './HelpRoute';
+import Moved from './Moved';
 import Root from './Root';
 
 const AuthLayout = () => (
@@ -32,28 +35,35 @@ const AuthLayout = () => (
 );
 
 const loadInlinePromptsView = () =>
-  importWithRecovery(() => import('~/components/Prompts/layouts/InlinePromptsView')).then((m) => ({
+  importWithRecovery(() => import('./Prompts')).then((m) => ({
     Component: m.default,
   }));
 
 const loadSkillsView = () =>
-  importWithRecovery(() => import('~/components/Skills/layouts/SkillsView')).then((m) => ({
+  importWithRecovery(() => import('./Skills')).then((m) => ({
     Component: m.default,
   }));
 
-const loadInsightsView = () =>
-  importWithRecovery(() => import('~/components/Insights')).then((m) => ({
+const loadWorkspace = () =>
+  importWithRecovery(() => import('~/components/Workspace/Workspace')).then((m) => ({
+    Component: m.default,
+  }));
+
+/** Insights is a sidebar section, so its page is the workspace's; the old address opens the
+ *  page, or the panel beside the chat. */
+const loadInsightsLink = () =>
+  importWithRecovery(() => import('./InsightsLink')).then((m) => ({
     Component: m.default,
   }));
 
 const loadProjectsView = () =>
   importWithRecovery(() => import('~/components/Projects')).then((m) => ({
-    Component: m.ProjectsView,
+    Component: m.ProjectsRoute,
   }));
 
 const loadProjectWorkspace = () =>
   importWithRecovery(() => import('~/components/Projects')).then((m) => ({
-    Component: m.ProjectWorkspace,
+    Component: m.ProjectWorkspaceRoute,
   }));
 
 /** These render messages (search results and reviewed conversations) or the agent marketplace,
@@ -68,14 +78,41 @@ const loadResponseReview = () =>
 const loadEventsConnect = () =>
   importWithRecovery(() => import('./EventsConnect')).then((m) => ({ Component: m.default }));
 
+/** Everything that runs an agent unattended: schedules and event subscriptions together. */
+const loadAutomations = () =>
+  importWithRecovery(() => import('./Automations')).then((m) => ({ Component: m.default }));
+const loadEventsRedirect = () =>
+  importWithRecovery(() => import('./Automations')).then((m) => ({
+    Component: m.EventsRedirect,
+  }));
+
+const loadArtifact = () =>
+  importWithRecovery(() => import('./Artifact')).then((m) => ({ Component: m.default }));
+
+const loadLibrary = () =>
+  importWithRecovery(() => import('~/components/Exhibit/library/Gate')).then((m) => ({
+    Component: m.default,
+  }));
+
 const loadSearch = () =>
   importWithRecovery(() => import('./Search')).then((m) => ({ Component: m.default }));
 
+/** Chooses between Marketplace v2 and the v1 page by the startup flag, so every
+ *  `/workspace/marketplace` address has one owner. */
 const loadMarketplace = () =>
-  importWithRecovery(() => import('./Marketplace')).then((m) => ({ Component: m.default }));
+  importWithRecovery(() => import('./MarketplaceV2')).then((m) => ({ Component: m.default }));
 
 const baseEl = document.querySelector('base');
 const baseHref = baseEl?.getAttribute('href') || '/';
+
+const eventsConnectPath = 'events/connect/:provider?';
+if (window.location.search || window.location.hash) {
+  const [match] =
+    matchRoutes([{ path: eventsConnectPath }], window.location.pathname, baseHref) ?? [];
+  if (match != null) {
+    stage(match.params.provider);
+  }
+}
 
 export const router = createBrowserRouter(
   [
@@ -85,13 +122,49 @@ export const router = createBrowserRouter(
       errorElement: <RouteErrorBoundary />,
     },
     {
-      path: 'events/connect/:provider?',
+      path: eventsConnectPath,
       lazy: loadEventsConnect,
+      errorElement: <RouteErrorBoundary />,
+    },
+    {
+      path: 'events',
+      lazy: loadEventsRedirect,
+      errorElement: <RouteErrorBoundary />,
+    },
+    {
+      path: 'channels/discord/install/resume',
+      lazy: () =>
+        importWithRecovery(() => import('./DiscordInstall')).then((m) => ({
+          Component: m.default,
+        })),
+      errorElement: <RouteErrorBoundary />,
+    },
+    {
+      path: 'channels/discord/result',
+      lazy: () =>
+        importWithRecovery(() => import('./DiscordResult')).then((m) => ({ Component: m.default })),
       errorElement: <RouteErrorBoundary />,
     },
     {
       path: 'channels/link',
       element: <ChannelLinkRoute />,
+      errorElement: <RouteErrorBoundary />,
+    },
+    {
+      path: 'channels/link/result',
+      lazy: () =>
+        importWithRecovery(() => import('./ChannelLinkResult')).then((m) => ({
+          Component: m.default,
+        })),
+      errorElement: <RouteErrorBoundary />,
+    },
+    {
+      /** A public link of an artifact. Outside sign-in, like a shared chat. */
+      path: 'share/artifact/:linkId',
+      lazy: () =>
+        importWithRecovery(() => import('~/components/Exhibit/public/Page')).then((m) => ({
+          Component: m.default,
+        })),
       errorElement: <RouteErrorBoundary />,
     },
     {
@@ -182,13 +255,68 @@ export const router = createBrowserRouter(
                   lazy: loadSearch,
                 },
                 {
+                  path: 'a/:artifactId',
+                  lazy: loadArtifact,
+                },
+                {
+                  path: 'workspace/artifacts',
+                  lazy: loadLibrary,
+                },
+                {
+                  path: 'workspace/projects',
+                  lazy: loadProjectsView,
+                },
+                {
+                  path: 'workspace/projects/:projectId',
+                  lazy: loadProjectWorkspace,
+                },
+                {
+                  path: 'workspace/automations/activity',
+                  lazy: loadAutomations,
+                },
+                {
+                  path: 'workspace/marketplace',
+                  lazy: loadMarketplace,
+                },
+                {
+                  path: 'workspace/marketplace/l/:slug',
+                  lazy: loadMarketplace,
+                },
+                {
+                  path: 'workspace/marketplace/v2',
+                  element: <Moved to="/workspace/marketplace" />,
+                },
+                {
+                  path: 'workspace/marketplace/v2/l/:slug',
+                  element: <Moved to="/workspace/marketplace/l/:slug" />,
+                },
+                {
+                  path: 'workspace/marketplace/v2/review',
+                  element: <Moved to="/workspace/marketplace/review" />,
+                },
+                {
+                  path: 'workspace/marketplace/:category',
+                  lazy: loadMarketplace,
+                },
+                {
+                  path: 'settings/connections',
+                  element: <SettingsRedirect connections />,
+                },
+                {
+                  path: 'workspace/memories',
+                  element: <SettingsRedirect />,
+                },
+                {
+                  path: 'workspace/:section',
+                  lazy: loadWorkspace,
+                },
+                {
                   path: 'prompts',
                   element: <Navigate to="/c/new" replace={true} />,
                 },
                 {
-                  /** Prompts are created from a dialog, so there is no "new" page to land on */
                   path: 'prompts/new',
-                  element: <Navigate to="/c/new" replace={true} />,
+                  lazy: loadInlinePromptsView,
                 },
                 {
                   path: 'prompts/:promptId',
@@ -200,7 +328,11 @@ export const router = createBrowserRouter(
                 },
                 {
                   path: 'insights',
-                  lazy: loadInsightsView,
+                  lazy: loadInsightsLink,
+                },
+                {
+                  path: 'automations',
+                  element: <Moved to="/workspace/automations/activity" />,
                 },
                 {
                   path: 'skills/new',
@@ -216,19 +348,19 @@ export const router = createBrowserRouter(
                 },
                 {
                   path: 'projects',
-                  lazy: loadProjectsView,
+                  element: <Moved to="/workspace/projects" />,
                 },
                 {
                   path: 'projects/:projectId',
-                  lazy: loadProjectWorkspace,
+                  element: <Moved to="/workspace/projects/:projectId" />,
                 },
                 {
                   path: 'agents',
-                  lazy: loadMarketplace,
+                  element: <Moved to="/workspace/marketplace" />,
                 },
                 {
                   path: 'agents/:category',
-                  lazy: loadMarketplace,
+                  element: <Moved to="/workspace/marketplace/:category" />,
                 },
               ],
             },

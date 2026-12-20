@@ -5,6 +5,7 @@ import {
   isEphemeralAgentId,
   getEphemeralSender,
   resolveSpecArtifacts,
+  normalizeArtifactMode,
   encodeEphemeralAgentId,
   resolveMCPAppsPolicy,
   resolveSpecUserToggles,
@@ -18,6 +19,7 @@ import type {
 } from 'librechat-data-provider';
 import type { AppConfig } from '@librechat/data-schemas';
 import type { MCPClientCapabilityProfile } from '~/mcp/capabilities';
+import type { PrimaryAgentRequest } from './authorized';
 import type { ParsedServerConfig } from '~/mcp/types';
 import {
   resolveEphemeralTools,
@@ -28,6 +30,7 @@ import {
 import { requiresEphemeralUserConnection, validateMCPServerConfig } from '~/mcp/utils';
 import { resolveMCPClientCapabilityProfile } from '~/mcp/capabilities';
 import { getLookupConcurrency } from '~/utils/concurrency';
+import { takeAuthorizedPrimaryAgent } from './authorized';
 import { getCustomEndpointConfig } from '~/app/config';
 import { helpConversationId } from '~/help/runtime';
 import { mapWithConcurrency } from '~/utils/promise';
@@ -56,8 +59,7 @@ export interface LoadAgentDeps {
 }
 
 export interface LoadAgentParams {
-  req: {
-    user?: { id?: string; role?: string };
+  req: PrimaryAgentRequest & {
     config?: AppConfig;
     body?: {
       conversationId?: string;
@@ -190,7 +192,9 @@ export async function loadEphemeralAgent(
     result.tool_options = toggleToolOptions;
   }
 
-  const artifacts = resolveSpecArtifacts(ephemeralAgent?.artifacts, modelSpec?.artifacts);
+  const artifacts = normalizeArtifactMode(
+    resolveSpecArtifacts(ephemeralAgent?.artifacts, modelSpec?.artifacts),
+  );
   if (artifacts != null) {
     result.artifacts = artifacts;
   }
@@ -205,6 +209,24 @@ export async function loadEphemeralAgent(
     }
   }
   return result as Agent;
+}
+
+/**
+ * Treats a Marketplace copy a takedown disabled as not found. The flag rides on the document
+ * every agent load path already reads, so each of them calls this on what it loaded.
+ */
+export function withoutDisabledCopy<T extends { marketplace?: { disabled?: boolean } | null }>(
+  agent: T | null | undefined,
+): T | null {
+  return !agent || agent.marketplace?.disabled === true ? null : agent;
+}
+
+/** Wraps a `getAgent` lookup so a takedown-disabled Marketplace copy resolves to `null`. */
+export function createMarketplaceAwareAgentLoader<
+  Q,
+  T extends { marketplace?: { disabled?: boolean } | null },
+>(getAgent: (query: Q) => Promise<T | null | undefined>): (query: Q) => Promise<T | null> {
+  return async (query: Q): Promise<T | null> => withoutDisabledCopy(await getAgent(query));
 }
 
 /**
@@ -242,7 +264,7 @@ export async function loadAgent(
   if (isEphemeralAgentId(agent_id)) {
     return loadEphemeralAgent({ req, spec, endpoint, model_parameters }, deps);
   }
-  const agent = await deps.getAgent({ id: agent_id });
+  const agent = withoutDisabledCopy(await deps.getAgent({ id: agent_id }));
 
   if (!agent) {
     return null;
@@ -250,4 +272,17 @@ export async function loadAgent(
 
   agent.version ??= agent.versions?.length ?? 0;
   return agent;
+}
+
+/** Resolve the primary chat agent after endpoint and model-spec options are applied. */
+export async function loadPrimaryAgent(
+  params: LoadAgentParams,
+  deps: LoadAgentDeps,
+): Promise<Agent | null> {
+  const { req, agent_id, endpoint } = params;
+  const agent = takeAuthorizedPrimaryAgent(req, agent_id);
+  if (agent && isAgentsEndpoint(endpoint) && !isEphemeralAgentId(agent_id)) {
+    return withoutDisabledCopy(agent);
+  }
+  return loadAgent(params, deps);
 }

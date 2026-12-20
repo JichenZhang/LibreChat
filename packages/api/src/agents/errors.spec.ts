@@ -1,3 +1,4 @@
+import { z } from 'zod';
 import { createServer } from 'node:http';
 import { Agent, errors, fetch } from 'undici';
 import { ErrorTypes } from 'librechat-data-provider';
@@ -6,11 +7,9 @@ import { GraphRecursionError } from '@langchain/langgraph';
 import type { AddressInfo } from 'node:net';
 import type { ModelErrorTrackerCallback } from './failures/tracker';
 import {
-  GENERIC_PROVIDER_ERROR,
   getLangChainErrorCode,
   getProviderErrorMessage,
   resolveLangChainError,
-  getUserFacingProviderError,
   isFatalAgentInitializationError,
   getAgentErrorMetadata,
   AgentNotFoundError,
@@ -20,6 +19,7 @@ import {
   isStepLimitError,
   getModelStreamFailure,
   resolveModelStreamError,
+  summarizeValidationIssues,
 } from './errors';
 import { MCPAuthenticationRejectedError, MCPAuthenticationRefreshError } from '~/mcp/errors';
 import { createTerminalRunErrorObserver } from './failures/terminal';
@@ -183,49 +183,6 @@ describe('LangChain provider error text', () => {
     });
   });
 
-  describe('getUserFacingProviderError', () => {
-    it('keeps a model-policy rejection safe and actionable under content protection', () => {
-      const error = new AgentModelPolicyError();
-      expect(getUserFacingProviderError(error, true)).toBe(error.message);
-      expect(getAgentErrorMetadata(error, true)).toMatchObject({
-        status: 403,
-        code: 'model_not_allowed',
-      });
-    });
-    it.each(['model_not_allowed', 'ERR_REMOTE'])(
-      'withholds provider code %s under protection',
-      (code) => {
-        const error = Object.assign(new Error('private provider text'), { status: 403, code });
-        expect(getAgentErrorMetadata(error, true)).toEqual({ status: 403 });
-        expect(getUserFacingProviderError(error, true)).toBe(GENERIC_PROVIDER_ERROR);
-      },
-    );
-
-    it('strips the docs URL from the forwarded provider message', () => {
-      const error = new Error(`429 budget exceeded${troubleshooting('MODEL_RATE_LIMIT')}`);
-      expect(getUserFacingProviderError(error, false)).toBe('429 budget exceeded');
-    });
-
-    it('withholds provider text when content protection is enabled', () => {
-      const error = new Error(`429 budget exceeded${troubleshooting('MODEL_RATE_LIMIT')}`);
-      expect(getUserFacingProviderError(error, true)).toBe(GENERIC_PROVIDER_ERROR);
-    });
-
-    it('falls back when stripping leaves nothing behind', () => {
-      const error = new Error(troubleshooting('MODEL_RATE_LIMIT').trim());
-      expect(getUserFacingProviderError(error, false)).toBe(GENERIC_PROVIDER_ERROR);
-    });
-
-    it('does not attempt to read a message off a non-Error rejection', () => {
-      expect(getUserFacingProviderError('boom', false)).toBe('An error occurred');
-    });
-
-    it('coerces an Error whose message was overwritten with an object', () => {
-      const error = Object.assign(new Error('replaced'), { message: { error: 'rate limited' } });
-      expect(getUserFacingProviderError(error, false)).toBe('[object Object]');
-    });
-  });
-
   describe('getProviderErrorMessage', () => {
     it('reports the provider wording without the docs URL', () => {
       const error = new Error(`400 masking unavailable${troubleshooting('MODEL_NOT_FOUND')}`);
@@ -352,6 +309,21 @@ describe('isStepLimitError', () => {
 });
 
 describe('getAgentErrorMetadata', () => {
+  it('keeps the code of a model-policy rejection under content protection', () => {
+    expect(getAgentErrorMetadata(new AgentModelPolicyError(), true)).toMatchObject({
+      status: 403,
+      code: 'model_not_allowed',
+    });
+  });
+
+  it.each(['model_not_allowed', 'ERR_REMOTE'])(
+    'withholds provider code %s under protection',
+    (code) => {
+      const error = Object.assign(new Error('private provider text'), { status: 403, code });
+      expect(getAgentErrorMetadata(error, true)).toEqual({ status: 403 });
+    },
+  );
+
   it.each([
     'binding_mismatch',
     'provider_missing',
@@ -655,5 +627,37 @@ describe('model stream failures', () => {
     );
 
     expect(getModelStreamFailure(hostile)).toBe('stalled');
+  });
+});
+
+describe('summarizeValidationIssues', () => {
+  it('keeps each code and a string top-level field, and nothing an issue quotes', () => {
+    const marker = 'submitted-text-marker';
+    const result = z
+      .object({
+        name: z.string(),
+        tool_options: z.record(z.string(), z.object({ enabled: z.boolean() })),
+        graph: z.string().refine(() => false, { message: `Graph "${marker}" is invalid` }),
+      })
+      .safeParse({ name: 42, tool_options: { [marker]: { enabled: marker } }, graph: marker });
+    expect(result.success).toBe(false);
+    if (result.success) return;
+
+    const summary = summarizeValidationIssues(result.error.issues);
+
+    expect(summary).toEqual([
+      { code: 'invalid_type', field: 'name' },
+      { code: 'invalid_type', field: 'tool_options' },
+      { code: 'custom', field: 'graph' },
+    ]);
+    expect(JSON.stringify(summary)).not.toContain(marker);
+  });
+
+  it('omits the field when the first path segment is not a string', () => {
+    const result = z.array(z.string()).safeParse([1]);
+    expect(result.success).toBe(false);
+    if (result.success) return;
+
+    expect(summarizeValidationIssues(result.error.issues)).toEqual([{ code: 'invalid_type' }]);
   });
 });

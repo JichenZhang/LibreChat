@@ -2,8 +2,8 @@ import { memo, useCallback, useEffect, useMemo, useRef } from 'react';
 import { useAtomValue } from 'jotai';
 import { useRecoilValue } from 'recoil';
 import { useForm } from 'react-hook-form';
-import { useParams } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
+import { useParams, useSearchParams } from 'react-router-dom';
 import { Constants, QueryKeys } from 'librechat-data-provider';
 import { ChatScreen, QueuedTurnPortalProvider } from '@librechat/chat/components';
 import {
@@ -18,29 +18,32 @@ import type { TChatProject, TSubmission } from 'librechat-data-provider';
 import type { UseFormReturn } from 'react-hook-form';
 import type { ChatFormValues } from '~/common';
 import { AddedChatContext, ChatFormProvider, useChatContext, useFileMapContext } from '~/Providers';
-import { AssistantsMapContext, useAssistantsMapContext } from '~/Providers/AssistantsMapContext';
 import { AgentsMapContext, useAgentsMapContext } from '~/Providers/AgentsMapContext';
 import { ComposerPreferencesContext } from '~/Providers/ComposerPreferencesContext';
 import Footer, { useLandingFooter, useConfiguredFooter } from './Footer';
+import { FIXED_RUN_PARAM } from '~/components/Automations/fixed/route';
+import { ConversationFilesProvider } from '~/Providers/MediaContext';
+import FixedRunReview from '~/components/Automations/fixed/Review';
 import { useChatSettings } from '~/Providers/ChatSettingsContext';
 import ApprovalProvider from './Messages/Content/ApprovalContext';
 import { preloadMessages, renderMessages } from './Messages/load';
 import ConversationStarters from './Input/ConversationStarters';
+import { helpChannelId, receiveHelpEntry } from './help/entry';
 import ProjectBadge from '~/components/Projects/ProjectBadge';
 import { OwnerTextProvider } from './Messages/PrivateText';
 import { TargetContext } from '~/Providers/TargetContext';
-import useTarget from '~/hooks/Chat/target';
 import { useAddedResponse, useLocalize } from '~/hooks';
+import PlaygroundHost from './Playground/Host';
 import { getDraft, setDraft } from '~/utils';
-import { helpChannelId, receiveHelpEntry } from './help/entry';
 import useHelpMode from './help/useHelpMode';
+import useTarget from '~/hooks/Chat/target';
 import HelpStarters from './help/Starters';
-import HelpSource from './help/Source';
-import HelpMount from './help/Mount';
 import Presentation from './Presentation';
 import WelcomeBackdrop from './Backdrop';
 import ChatForm from './Input/ChatForm';
+import HelpSource from './help/Source';
 import { TraceSurface } from './Trace';
+import HelpMount from './help/Mount';
 import Lia from '~/components/Lia';
 import Watching from './Watching';
 import AskHost from './AskHost';
@@ -53,6 +56,9 @@ type ChatViewProps = {
   project?: TChatProject;
   /** The route is loading another conversation, or failed to. */
   routePending?: boolean;
+  /** Something the route needs before it can set the chat up failed to load. */
+  startFailed?: boolean;
+  onRetryStart?: () => void;
   historyReady?: boolean;
 };
 
@@ -205,6 +211,9 @@ function ChatViewScreen({
     conversation?.conversationId === conversationId && conversation?.gardenHelp === true,
   );
 
+  const helpStarters =
+    isLoading || isFetching ? null : <HelpStarters focus={() => methods.setFocus('text')} />;
+
   return (
     <>
       {helpMode && (
@@ -250,19 +259,11 @@ function ChatViewScreen({
               greeting and the composer together and goes with them on the first message. It
               paints nothing unless the theme asks and the build registers one. */}
             {isLanding && !helpMode && <WelcomeBackdrop />}
-            {column}
+            <ConversationFilesProvider messages={messages}>{column}</ConversationFilesProvider>
             {helpMode && <HelpSource messages={messages} />}
           </OwnerTextProvider>
         )}
-        starters={
-          helpMode ? (
-            isLoading || isFetching ? null : (
-              <HelpStarters focus={() => methods.setFocus('text')} />
-            )
-          ) : (
-            <ConversationStarters />
-          )
-        }
+        starters={helpMode ? helpStarters : <ConversationStarters />}
         renderComposer={({ isLanding, footerBelow, project: composerProject, placeholder }) => (
           /* Typing a first message is the cue that the list is next. */
           <div
@@ -309,6 +310,8 @@ function ChatViewPane({
   index = 0,
   project,
   routePending = false,
+  startFailed = false,
+  onRetryStart,
   conversationId,
 }: ChatViewProps & {
   conversationId?: string;
@@ -320,6 +323,12 @@ function ChatViewPane({
   const modularChat = useRecoilValue(store.modularChat);
   const speechSettingsInitialized = useRecoilValue(store.speechSettingsInitialized);
   const centerFormOnLanding = useRecoilValue(store.centerFormOnLanding);
+  const speechToText = useRecoilValue(store.speechToText);
+  const textToSpeech = useRecoilValue(store.textToSpeech);
+  const automaticPlayback = useRecoilValue(store.automaticPlayback);
+  const maximizeChatSpace = useRecoilValue(store.maximizeChatSpace);
+  const slashCommand = useRecoilValue(store.slashCommand);
+  const atCommand = useRecoilValue(store.atCommand);
   const pendingAction = useAtomValue(
     pendingApprovalActionFamily(conversationId ?? Constants.NEW_CONVO),
   );
@@ -347,15 +356,36 @@ function ChatViewPane({
     defaultValues: { text: '' },
   });
   const composerPreferences = useMemo(
-    () => ({ enterToSend, autoSendText, speechSettingsInitialized, modularChat }),
-    [enterToSend, autoSendText, speechSettingsInitialized, modularChat],
+    () => ({
+      enterToSend,
+      autoSendText,
+      speechSettingsInitialized,
+      modularChat,
+      speechToText,
+      textToSpeech,
+      automaticPlayback,
+      maximizeChatSpace,
+      slashCommand,
+      atCommand,
+    }),
+    [
+      enterToSend,
+      autoSendText,
+      speechSettingsInitialized,
+      modularChat,
+      speechToText,
+      textToSpeech,
+      automaticPlayback,
+      maximizeChatSpace,
+      slashCommand,
+      atCommand,
+    ],
   );
 
   const fileMap = useFileMapContext();
   const chat = useChatContext();
   const target = useTarget(chat.conversation, chat.setConversation);
   const agentsMap = useAgentsMapContext();
-  const assistantsMap = useAssistantsMapContext();
   const selectedAgents = useMemo(() => {
     const agent = target.agent;
     if (!agent) {
@@ -364,75 +394,66 @@ function ChatViewPane({
     // Keep chat metadata already authorized by the catalog, such as the agent's skill scope.
     return { ...agentsMap, [agent.id]: { ...agentsMap?.[agent.id], ...agent } };
   }, [agentsMap, target.agent]);
-  const selectedAssistants = useMemo(
-    () =>
-      target.assistant && chat.conversation?.endpoint
-        ? {
-            ...assistantsMap,
-            [chat.conversation.endpoint]: {
-              ...assistantsMap?.[chat.conversation.endpoint],
-              [target.assistant.id]: target.assistant,
-            },
-          }
-        : assistantsMap,
-    [assistantsMap, target.assistant, chat.conversation?.endpoint],
-  );
   const addedChatHelpers = useAddedResponse();
   const addedTarget = useTarget(addedChatHelpers.conversation, addedChatHelpers.setConversation);
   const readiness = useMemo(
     () => ({
       ready: target.ready && (addedChatHelpers.conversation == null || addedTarget.ready),
-      pending: target.pending || (addedChatHelpers.conversation != null && addedTarget.pending),
-      failed: target.failed || (addedChatHelpers.conversation != null && addedTarget.failed),
+      pending:
+        !startFailed &&
+        (target.pending || (addedChatHelpers.conversation != null && addedTarget.pending)),
+      failed:
+        startFailed ||
+        target.failed ||
+        (addedChatHelpers.conversation != null && addedTarget.failed),
       denied: target.denied || (addedChatHelpers.conversation != null && addedTarget.denied),
       missing: target.missing || (addedChatHelpers.conversation != null && addedTarget.missing),
       retry: () => {
+        if (startFailed) onRetryStart?.();
         target.retry();
         if (addedChatHelpers.conversation) addedTarget.retry();
       },
     }),
-    [target, addedTarget, addedChatHelpers.conversation],
+    [target, addedTarget, addedChatHelpers.conversation, startFailed, onRetryStart],
   );
 
   return (
     <TargetContext.Provider value={readiness}>
       <AgentsMapContext.Provider value={selectedAgents}>
-        <AssistantsMapContext.Provider value={selectedAssistants}>
-          <AskHost saveDrafts={saveDrafts}>
-            <ChatFormProvider {...methods}>
-              <ComposerRestoreProvider>
-                <QueuedTurnPortalProvider>
-                  <AddedChatContext.Provider value={addedChatHelpers}>
-                    <ApprovalProvider pendingAction={pendingAction}>
-                      <ComposerPreferencesContext.Provider value={composerPreferences}>
-                        <Presentation routePending={routePending}>
-                          <TraceSurface conversationId={conversationId}>
-                            <ChatViewScreen
-                              index={index}
-                              project={project}
-                              routePending={routePending}
-                              conversationId={conversationId}
-                              fileMap={fileMap}
-                              isSubmitting={chat.isSubmitting}
-                              enterToSend={enterToSend}
-                              autoSendText={autoSendText}
-                              speechSettingsInitialized={speechSettingsInitialized}
-                              centerFormOnLanding={centerFormOnLanding}
-                              landingFooter={landingFooter}
-                              configuredFooter={configuredFooter}
-                              submission={rootSubmission}
-                              methods={methods}
-                            />
-                          </TraceSurface>
-                        </Presentation>
-                      </ComposerPreferencesContext.Provider>
-                    </ApprovalProvider>
-                  </AddedChatContext.Provider>
-                </QueuedTurnPortalProvider>
-              </ComposerRestoreProvider>
-            </ChatFormProvider>
-          </AskHost>
-        </AssistantsMapContext.Provider>
+        <AskHost saveDrafts={saveDrafts}>
+          <ChatFormProvider {...methods}>
+            <ComposerRestoreProvider>
+              <QueuedTurnPortalProvider>
+                <AddedChatContext.Provider value={addedChatHelpers}>
+                  <ApprovalProvider pendingAction={pendingAction}>
+                    <ComposerPreferencesContext.Provider value={composerPreferences}>
+                      <Presentation routePending={routePending}>
+                        <TraceSurface conversationId={conversationId}>
+                          <ChatViewScreen
+                            index={index}
+                            project={project}
+                            routePending={routePending}
+                            conversationId={conversationId}
+                            fileMap={fileMap}
+                            isSubmitting={chat.isSubmitting}
+                            enterToSend={enterToSend}
+                            autoSendText={autoSendText}
+                            speechSettingsInitialized={speechSettingsInitialized}
+                            centerFormOnLanding={centerFormOnLanding}
+                            landingFooter={landingFooter}
+                            configuredFooter={configuredFooter}
+                            submission={rootSubmission}
+                            methods={methods}
+                          />
+                        </TraceSurface>
+                      </Presentation>
+                    </ComposerPreferencesContext.Provider>
+                  </ApprovalProvider>
+                </AddedChatContext.Provider>
+              </QueuedTurnPortalProvider>
+            </ComposerRestoreProvider>
+          </ChatFormProvider>
+        </AskHost>
       </AgentsMapContext.Provider>
     </TargetContext.Provider>
   );
@@ -441,10 +462,16 @@ function ChatViewPane({
 function ChatView(props: ChatViewProps) {
   const { index = 0, historyReady = true } = props;
   const { conversationId } = useParams();
+  const [params] = useSearchParams();
 
   return (
     <ChatSessionProvider index={index} conversationId={conversationId} historyReady={historyReady}>
-      <ChatViewPane {...props} conversationId={conversationId} />
+      <PlaygroundHost conversationId={conversationId}>
+        <ChatViewPane {...props} conversationId={conversationId} />
+      </PlaygroundHost>
+      {index === 0 && params.has(FIXED_RUN_PARAM) && (
+        <FixedRunReview conversationId={conversationId} pending={props.routePending} />
+      )}
     </ChatSessionProvider>
   );
 }

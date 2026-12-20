@@ -32,12 +32,6 @@ import type { RequirementDeps } from './requirements';
 import type { ExecutionPrincipal } from './principal';
 import type { ReadyCache, ReadyKey } from './ready';
 import {
-  ScheduledMCPBearerError,
-  MCPAuthenticationRejectedError,
-  MCPOAuthSecretReentryRequiredError,
-  isOAuthAuthenticationError,
-} from '~/mcp/errors';
-import {
   getMissingCustomUserVars,
   splitMCPToolKey,
   findShadowedServerNames,
@@ -45,11 +39,11 @@ import {
 } from '~/mcp/utils';
 import { MCPConfigInitializationCanceledError } from '~/mcp/registry/MCPServersRegistry';
 import { createMCPRequestContext, cleanupMCPRequestContext } from '~/mcp/request';
+import { createConcurrencyLimiter, mapWithConcurrency } from '~/utils/promise';
 import { RunGrantPolicyError, listedMCPKeys } from './policy';
 import { getAppConfigOptionsFromUser } from '~/app/service';
-import { createConcurrencyLimiter } from '~/utils/promise';
-import { OboTokenResolutionError } from '~/mcp/oauth/obo';
-import { OpenIDReauthRequiredError } from '~/utils/oidc';
+import { mcpFailure, PreflightError } from './readiness';
+import { ScheduledMCPBearerError } from '~/mcp/errors';
 import { resolveRequirements } from './requirements';
 import { formatMCPServerTools } from '~/mcp/tools';
 import { checkAccess } from '~/middleware/access';
@@ -62,26 +56,8 @@ import { actingPrincipal } from './principal';
 // cannot multiply that per-request fan-out into an unbounded connection burst.
 const MAX_SHARED_MCP_PREFLIGHT_CONCURRENCY = 10;
 
-/** At least one MCP server a run needs is not ready. With no outcome, the owner was not found. */
-export class PreflightError extends Error {
-  readonly code: Exclude<ScheduleMCPStatus, 'ready'>;
-
-  constructor(readonly outcomes: ScheduleMCPOutcome[]) {
-    const code = preflightCode(outcomes);
-    super(`${code}: ${JSON.stringify(outcomes)}`);
-    this.code = code;
-  }
-}
-
-/** One response discriminator for every admission surface. */
-export function preflightCode(outcomes: ScheduleMCPOutcome[]): Exclude<ScheduleMCPStatus, 'ready'> {
-  if (outcomes.some((item) => item.status === 'mcp_permission_denied'))
-    return 'mcp_permission_denied';
-  if (outcomes.some((item) => item.status === 'mcp_configuration_missing'))
-    return 'mcp_configuration_missing';
-  if (outcomes.some((item) => item.status === 'mcp_reauth_required')) return 'mcp_reauth_required';
-  return 'mcp_unavailable';
-}
+// Kept beside the status table, which the run's own tool load and agents/errors read too.
+export { PreflightError, preflightCode } from './readiness';
 
 export interface PreflightOptions<Identity extends RunGrantIdentity = ScheduledMCPIdentity> {
   concurrency: number;
@@ -161,6 +137,8 @@ export function createPreflight<Identity extends RunGrantIdentity = ScheduledMCP
   cache?: ReadyCache,
 ): Preflight<Identity> {
   const sharedProbeLimit = createConcurrencyLimiter(MAX_SHARED_MCP_PREFLIGHT_CONCURRENCY);
+  // Cached catalogs skip the connection limiter, so authorization has its own shared slots.
+  const authorizeTool = createConcurrencyLimiter(MAX_SHARED_MCP_PREFLIGHT_CONCURRENCY);
   const runPreflight: Preflight<Identity> = async (agentId, principal, options) => {
     const signal = options.signal;
     const identity = options.identity;
@@ -388,6 +366,7 @@ export function createPreflight<Identity extends RunGrantIdentity = ScheduledMCP
       Object.entries(rawConfig).filter(([serverName]) => selected.has(serverName)),
     );
     const requestProbeLimit = createConcurrencyLimiter(options.concurrency);
+    const requestAuthorizeLimit = createConcurrencyLimiter(options.concurrency);
     const config = await deps.ensureConfigServers(selectedRawConfig, (task) =>
       requestProbeLimit(() => {
         if (signal?.aborted) throw new MCPConfigInitializationCanceledError();
@@ -431,34 +410,10 @@ export function createPreflight<Identity extends RunGrantIdentity = ScheduledMCP
       reauth: boolean,
     ): Promise<ScheduleMCPOutcome[]> => {
       if (snapshot.authenticationError) throw snapshot.authenticationError;
-      if (execution) {
-        const authorizations: Array<Promise<unknown>> = [];
-        for (const [toolKey, owners] of toolAgentIds.get(server) ?? []) {
-          const [selectionName] = splitMCPToolKey(toolKey, authoritativeCandidates);
-          const definitions = snapshot.tools.filter(
-            (tool) =>
-              tool.name === selectionName ||
-              stripServerNamePrefix(tool.name, normalizeServerName(server)) === selectionName,
-          );
-          for (const ownerId of owners) {
-            authorizations.push(
-              execution.bind(ownerId, selectionName).authorize({
-                user,
-                serverName: server,
-                serverConfig,
-                toolName: definitions.length === 1 ? definitions[0].name : '',
-                loadTools: async () => snapshot,
-                signal,
-                readiness: true,
-              }),
-            );
-          }
-        }
-        await Promise.all(authorizations);
-      }
+      const normalized = normalizeServerName(server);
       const available = new Set(Object.keys(formatMCPServerTools(server, snapshot.tools)));
       for (const tool of snapshot.tools) {
-        available.add(`${tool.name}${Constants.mcp_delimiter}${normalizeServerName(server)}`);
+        available.add(`${tool.name}${Constants.mcp_delimiter}${normalized}`);
       }
       let status: ScheduleMCPStatus = 'ready';
       if (reauth) {
@@ -467,6 +422,42 @@ export function createPreflight<Identity extends RunGrantIdentity = ScheduledMCP
         status = 'mcp_unavailable';
       } else if (available.size === 0 || !required.every((tool) => available.has(tool))) {
         status = 'mcp_configuration_missing';
+      }
+      const grant = execution;
+      if (status === 'ready' && grant) {
+        const names = new Map<string, string | null>();
+        for (const tool of snapshot.tools) {
+          for (const name of new Set([tool.name, stripServerNamePrefix(tool.name, normalized)])) {
+            names.set(name, names.has(name) ? null : tool.name);
+          }
+        }
+        const checks: Array<{ ownerId: string; selectionName: string; toolName: string }> = [];
+        for (const [toolKey, owners] of toolAgentIds.get(server) ?? []) {
+          const [selectionName] = splitMCPToolKey(toolKey, authoritativeCandidates);
+          const toolName = names.get(selectionName);
+          if (toolName == null)
+            return outcomesForOwners(server, 'mcp_configuration_missing', owners);
+          for (const ownerId of owners) checks.push({ ownerId, selectionName, toolName });
+        }
+        await mapWithConcurrency(
+          checks,
+          options.concurrency,
+          ({ ownerId, selectionName, toolName }) =>
+            requestAuthorizeLimit(() =>
+              authorizeTool(() => {
+                throwIfAborted();
+                return grant.bind(ownerId, selectionName).authorize({
+                  user,
+                  serverName: server,
+                  serverConfig,
+                  toolName,
+                  loadTools: async () => snapshot,
+                  signal,
+                  readiness: true,
+                });
+              }),
+            ),
+        );
       }
       const missingTools =
         status === 'mcp_configuration_missing'
@@ -484,25 +475,9 @@ export function createPreflight<Identity extends RunGrantIdentity = ScheduledMCP
     const failed = (server: string, error: unknown, reauth: boolean): ScheduleMCPOutcome[] => {
       if (error instanceof ScheduledMCPBearerError || error instanceof RunGrantPolicyError)
         return error.outcomes;
-      if (
-        error instanceof OboTokenResolutionError &&
-        error.reason === 'missing_upstream_provider'
-      ) {
-        return outcomesForOwners(server, 'mcp_configuration_missing').map((outcome) => ({
-          ...outcome,
-          detail: 'unattended_auth_required' as const,
-        }));
-      }
-      return outcomesForOwners(
-        server,
-        reauth ||
-          error instanceof MCPAuthenticationRejectedError ||
-          error instanceof OpenIDReauthRequiredError ||
-          (error instanceof OboTokenResolutionError && !error.retryable) ||
-          error instanceof MCPOAuthSecretReentryRequiredError ||
-          isOAuthAuthenticationError(error)
-          ? 'mcp_reauth_required'
-          : 'mcp_unavailable',
+      const { status, detail } = mcpFailure({ error, reauth });
+      return outcomesForOwners(server, status).map((outcome) =>
+        detail != null ? { ...outcome, detail } : outcome,
       );
     };
     const isReady = (outcomes: ScheduleMCPOutcome[]) =>

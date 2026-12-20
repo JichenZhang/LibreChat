@@ -4,10 +4,13 @@ import { ErrorTypes, SystemRoles } from 'librechat-data-provider';
 import { logger, tenantStorage, createMethods, createModels } from '@librechat/data-schemas';
 import type { IUser, AppConfig, UserMethods } from '@librechat/data-schemas';
 import type { CommandStartedEvent } from 'mongodb';
-import type { FilterQuery } from 'mongoose';
 import {
   findOpenIDUser,
   getOpenIdEmail,
+  isOpenIdEmailVerified,
+  applyOpenIDProfile,
+  applyGoogleOfflineAuth,
+  bindOpenIdEmailAccount,
   getOpenIdIssuer,
   createOpenIDUser,
   isOpenIdIssuerMatch,
@@ -121,6 +124,33 @@ describe('getOpenIdIssuer', () => {
   });
 });
 
+describe('OpenID email evidence', () => {
+  it('accepts only a boolean verification claim for the selected address', () => {
+    const email = 'me@example.com';
+    expect(isOpenIdEmailVerified(email, { email, email_verified: true })).toBe(true);
+    expect(isOpenIdEmailVerified(email, { email, email_verified: 'false' })).toBe(false);
+    expect(
+      isOpenIdEmailVerified(email, { email: 'someone-else@example.com', email_verified: true }),
+    ).toBe(false);
+  });
+
+  it('preserves the stored email on a subject-bound login with an unverified new address', () => {
+    const user = {
+      _id: newId(),
+      email: 'original@example.com',
+      emailVerified: true,
+    } as IUser;
+    const updated = applyOpenIDProfile(user, {
+      openidId: 'subject',
+      email: 'new@example.com',
+      emailVerified: false,
+      name: 'User',
+      username: 'user',
+    });
+    expect(updated).toMatchObject({ email: user.email, emailVerified: true, openidId: 'subject' });
+  });
+});
+
 describe('findOpenIDUser', () => {
   let mockFindUser: jest.MockedFunction<UserMethods['findUser']>;
   const originalOpenIdIssuer = process.env.OPENID_ISSUER;
@@ -159,6 +189,7 @@ describe('findOpenIDUser', () => {
         openidId: 'openid_123',
         openidIssuer: issuer,
         findUser: mockFindUser,
+        emailVerified: true,
         email: 'user@example.com',
       });
 
@@ -225,6 +256,7 @@ describe('findOpenIDUser', () => {
         openidIssuer: issuer,
         findUser: mockFindUser,
         idOnTheSource: 'source_123',
+        emailVerified: true,
         email: 'user@example.com',
       });
 
@@ -256,6 +288,7 @@ describe('findOpenIDUser', () => {
         openidId: 'openid_123',
         openidIssuer: 'https://issuer.example.com/',
         findUser: mockFindUser,
+        emailVerified: true,
         email: 'user@example.com',
       });
 
@@ -343,6 +376,7 @@ describe('findOpenIDUser', () => {
         openidId: 'openid_123',
         idOnTheSource: 'source_123',
         findUser: mockFindUser,
+        emailVerified: true,
         email: 'user@example.com',
       });
 
@@ -373,6 +407,7 @@ describe('findOpenIDUser', () => {
         openidId: 'openid_123',
         openidIssuer: issuer,
         findUser: mockFindUser,
+        emailVerified: true,
         email: 'user@example.com',
       });
 
@@ -399,6 +434,7 @@ describe('findOpenIDUser', () => {
         openidId: 'openid_123',
         openidIssuer: issuer,
         findUser: mockFindUser,
+        emailVerified: true,
         email: 'user@example.com',
       });
 
@@ -449,6 +485,7 @@ describe('findOpenIDUser', () => {
         openidId: 'openid_123',
         openidIssuer: issuer,
         findUser: mockFindUser,
+        emailVerified: true,
         email: 'user@example.com',
       });
 
@@ -474,6 +511,7 @@ describe('findOpenIDUser', () => {
         openidId: 'openid_123',
         openidIssuer: issuer,
         findUser: mockFindUser,
+        emailVerified: true,
         email: 'user@example.com',
       });
 
@@ -500,6 +538,7 @@ describe('findOpenIDUser', () => {
         openidId: 'openid_123',
         openidIssuer: issuer,
         findUser: mockFindUser,
+        emailVerified: true,
         email: 'user@example.com',
       });
 
@@ -526,6 +565,7 @@ describe('findOpenIDUser', () => {
         openidId: 'openid_123',
         openidIssuer: 'https://issuer-b.example.com',
         findUser: mockFindUser,
+        emailVerified: true,
         email: 'user@example.com',
       });
 
@@ -552,6 +592,7 @@ describe('findOpenIDUser', () => {
         openidId: 'openid_123',
         openidIssuer: 'https://issuer-b.example.com',
         findUser: mockFindUser,
+        emailVerified: true,
         email: 'user@example.com',
       });
 
@@ -572,14 +613,14 @@ describe('findOpenIDUser', () => {
         // No provider and no openidId - needs migration
       } as IUser;
 
-      mockFindUser
-        .mockResolvedValueOnce(null) // Primary condition fails
-        .mockResolvedValueOnce(mockUser); // Email search finds user without openidId
+      process.env.OPENID_ISSUER = issuer;
+      mockFindUser.mockImplementation(async (filter) => (filter.email ? mockUser : null));
 
       const result = await findOpenIDUser({
         openidId: 'openid_123',
         openidIssuer: issuer,
         findUser: mockFindUser,
+        emailVerified: true,
         email: 'user@example.com',
       });
 
@@ -592,6 +633,7 @@ describe('findOpenIDUser', () => {
         },
         error: null,
         migration: true,
+        needsEmailBinding: true,
       });
     });
 
@@ -602,12 +644,14 @@ describe('findOpenIDUser', () => {
         username: 'testuser',
       } as IUser;
 
-      mockFindUser.mockResolvedValueOnce(null).mockResolvedValueOnce(mockUser);
+      process.env.OPENID_ISSUER = issuer;
+      mockFindUser.mockImplementation(async (filter) => (filter.email ? mockUser : null));
 
       const result = await findOpenIDUser({
         openidId: 'openid_123',
         openidIssuer: 'https://issuer.example.com',
         findUser: mockFindUser,
+        emailVerified: true,
         email: 'user@example.com',
       });
 
@@ -620,6 +664,7 @@ describe('findOpenIDUser', () => {
         },
         error: null,
         migration: true,
+        needsEmailBinding: true,
       });
     });
 
@@ -638,6 +683,7 @@ describe('findOpenIDUser', () => {
         openidId: 'openid_123',
         openidIssuer: issuer,
         findUser: mockFindUser,
+        emailVerified: true,
         email: 'user@example.com',
       });
 
@@ -663,6 +709,7 @@ describe('findOpenIDUser', () => {
         openidId: 'openid_123',
         openidIssuer: issuer,
         findUser: mockFindUser,
+        emailVerified: true,
         email: 'user@example.com',
       });
 
@@ -684,6 +731,7 @@ describe('findOpenIDUser', () => {
       await findOpenIDUser({
         openidId: 'openid_123',
         findUser: mockFindUser,
+        emailVerified: true,
         email: 'user@example.com',
         strategyName: 'customStrategy',
       });
@@ -700,6 +748,7 @@ describe('findOpenIDUser', () => {
       await findOpenIDUser({
         openidId: 'openid_123',
         findUser: mockFindUser,
+        emailVerified: true,
         email: 'user@example.com',
       });
 
@@ -745,17 +794,16 @@ describe('findOpenIDUser', () => {
       });
     });
 
-    it('should handle both openidId and idOnTheSource as empty strings', async () => {
+    it('never uses email without a stable OpenID subject', async () => {
       await findOpenIDUser({
         openidId: '',
         findUser: mockFindUser,
         idOnTheSource: '',
         email: 'user@example.com',
+        emailVerified: true,
       });
 
-      // Should skip primary search and go directly to email search
-      expect(mockFindUser).toHaveBeenCalledTimes(1);
-      expect(mockFindUser).toHaveBeenCalledWith({ email: 'user@example.com' });
+      expect(mockFindUser).not.toHaveBeenCalled();
     });
 
     it('should pass email to findUser for case-insensitive lookup (findUser handles normalization)', async () => {
@@ -774,6 +822,7 @@ describe('findOpenIDUser', () => {
         openidId: 'openid_123',
         openidIssuer: issuer,
         findUser: mockFindUser,
+        emailVerified: true,
         email: 'User@Example.COM',
       });
 
@@ -798,31 +847,22 @@ describe('findOpenIDUser', () => {
       expect(recordOpenIDUserLookup).toHaveBeenCalledWith('error', expect.any(Number));
     });
 
-    it('should reject email fallback when openidId is empty and user has a stored openidId', async () => {
-      const mockUser: IUser = {
-        _id: newId(),
-        provider: 'openid',
-        openidId: 'existing-real-id',
-        email: 'user@example.com',
-        username: 'testuser',
-      } as IUser;
-
-      mockFindUser.mockResolvedValueOnce(mockUser);
-
-      const result = await findOpenIDUser({
-        openidId: '',
-        findUser: mockFindUser,
-        email: 'user@example.com',
-      });
-
-      expect(mockFindUser).toHaveBeenCalledTimes(1);
-      expect(mockFindUser).toHaveBeenCalledWith({ email: 'user@example.com' });
-      expect(result).toEqual({
-        user: null,
-        error: ErrorTypes.AUTH_FAILED,
-        migration: false,
-      });
-    });
+    it.each([undefined, false])(
+      'skips email fallback with emailVerified=%s',
+      async (emailVerified) => {
+        mockFindUser.mockResolvedValue(null);
+        const result = await findOpenIDUser({
+          openidId: 'new-subject',
+          openidIssuer: issuer,
+          findUser: mockFindUser,
+          email: 'user@example.com',
+          emailVerified,
+        });
+        expect(result.user).toBeNull();
+        expect(mockFindUser).toHaveBeenCalledTimes(1);
+        expect(mockFindUser).not.toHaveBeenCalledWith({ email: 'user@example.com' });
+      },
+    );
   });
 });
 
@@ -946,7 +986,9 @@ describe('findOpenIDUser Mongo compatibility', () => {
     expect(result.user?.email).toBe('target@example.com');
     expect(filters).toEqual([{ openidId: 'target-sub', openidIssuer: issuer }]);
 
-    const explain = await User.findOne(filters[0] as FilterQuery<IUser>).explain('executionStats');
+    const filter = filters[0];
+    if (!isRecord(filter)) throw new Error('Expected the captured MongoDB filter');
+    const explain = await User.findOne(filter).explain('executionStats');
     expect(planContainsStage(explain, 'IXSCAN')).toBe(true);
     expect(getTotalDocsExamined(explain)).toBeLessThanOrEqual(1);
   });
@@ -1119,6 +1161,19 @@ describe('createOpenIDUser', () => {
     await User.syncIndexes();
   });
 
+  it('atomically lets only one provider subject bind a pre-provisioned account', async () => {
+    const account = await User.create({ email, provider: 'openid', role: SystemRoles.USER });
+    const accountRef = { _id: account._id, email: account.email };
+    const winners = await Promise.all(
+      ['subject-one', 'subject-two'].map((subject) =>
+        bindOpenIdEmailAccount(accountRef, subject, issuer, methods.updateUser),
+      ),
+    );
+    expect(winners.filter(Boolean)).toHaveLength(1);
+    const stored = await User.findById(account._id).lean();
+    expect(stored?.openidId).toBe(winners[0] ? 'subject-one' : 'subject-two');
+  });
+
   it('resolves concurrent first logins to the one user that was created', async () => {
     const lookups = await Promise.all([findOpenIDUser(getLookup()), findOpenIDUser(getLookup())]);
     expect(lookups.map((lookup) => lookup.user)).toEqual([null, null]);
@@ -1150,9 +1205,9 @@ describe('createOpenIDUser', () => {
     expect(user).toEqual(
       expect.objectContaining({
         openidId,
-        email: 'renamed@example.com',
+        email,
         name: 'Renamed',
-        emailVerified: false,
+        emailVerified: true,
       }),
     );
   });
@@ -1296,7 +1351,7 @@ describe('createOpenIDUser', () => {
       profile: { ...profile, email: 'taken@example.com' },
     });
 
-    await expect(login).rejects.toThrow('conflicts with an account the lookup cannot resolve');
+    await expect(login).rejects.toThrow(ErrorTypes.AUTH_FAILED);
   });
 
   it('rethrows other create failures without a second lookup', async () => {
@@ -1309,5 +1364,50 @@ describe('createOpenIDUser', () => {
 
     await expect(login).rejects.toMatchObject({ name: 'ValidationError' });
     expect(findUser).not.toHaveBeenCalled();
+  });
+});
+
+describe('applyGoogleOfflineAuth', () => {
+  it('adds offline and consent only for Google with reuse enabled, preserving existing params', () => {
+    const google = applyGoogleOfflineAuth(new URLSearchParams(), {
+      issuer: 'https://accounts.google.com/.well-known/openid-configuration',
+      reuse: true,
+    });
+    expect(google.get('access_type')).toBe('offline');
+    expect(google.get('prompt')).toBe('consent');
+
+    const preserved = applyGoogleOfflineAuth(
+      new URLSearchParams({ access_type: 'online', prompt: 'select_account' }),
+      { issuer: 'https://accounts.google.com', reuse: true },
+    );
+    expect(preserved.get('access_type')).toBe('online');
+    expect(preserved.get('prompt')).toBe('select_account');
+
+    const otherIssuer = applyGoogleOfflineAuth(new URLSearchParams(), {
+      issuer: 'https://accounts.google.com.example.com',
+      reuse: true,
+    });
+    expect(otherIssuer.has('access_type')).toBe(false);
+    expect(otherIssuer.has('prompt')).toBe(false);
+
+    const reuseOff = applyGoogleOfflineAuth(new URLSearchParams(), {
+      issuer: 'https://accounts.google.com',
+      reuse: false,
+    });
+    expect(reuseOff.has('access_type')).toBe(false);
+    expect(reuseOff.has('prompt')).toBe(false);
+
+    expect(applyGoogleOfflineAuth({ session: false })).toEqual({
+      session: false,
+      accessType: 'offline',
+      prompt: 'consent',
+    });
+    expect(
+      applyGoogleOfflineAuth({ session: false, accessType: 'online', prompt: 'select_account' }),
+    ).toEqual({
+      session: false,
+      accessType: 'online',
+      prompt: 'select_account',
+    });
   });
 });

@@ -5,6 +5,7 @@ import fs from 'fs';
 import path from 'path';
 import { getLocalE2EEnv, getE2EBaseURL } from './setup/env';
 import { managementAuth } from './setup/agent-management';
+import { specs as tooling } from './setup/tooling';
 import { storageStatePath } from './setup/user';
 import { serialProjects } from './setup/serial';
 
@@ -132,8 +133,6 @@ if (modelFixtureRecording) {
     );
   }
 }
-const assistantsServerPath = path.resolve(rootPath, 'e2e/setup/fake-assistants-server.js');
-const ASSISTANTS_PORT = process.env.E2E_ASSISTANTS_PORT || '8890';
 const fluxServerPath = path.resolve(rootPath, 'e2e/setup/fake-flux-server.js');
 const FLUX_PORT = process.env.E2E_FLUX_PORT || '8794';
 const configTemplatePath = path.resolve(rootPath, 'e2e/config/librechat.e2e.yaml');
@@ -205,6 +204,10 @@ const vanillaOverrides = {
   STREAM_KEEP_COMPLETED_JOBS: 'true',
   FORK_IP_MAX: '100',
   FORK_USER_MAX: '100',
+  /** Every spec that calls the Agents API does so as one of a few shared users, so specs that
+   *  happen to share a shard would use up the 40 runs a minute between them. */
+  AGENT_RUN_USER_MAX: '10000',
+  AGENT_RUN_KEY_MAX: '10000',
   /** A local `.env` may enable balance enforcement, which `neutralizeCredentialEnv`
    *  does not blank (not credential-shaped); the fresh e2e user has no balance
    *  record, so every streaming spec would be refused with a token_balance
@@ -241,10 +244,6 @@ const baseEnv = {
           process.env.MCP_SANDBOX_FRAME_ANCESTORS ?? 'http://127.0.0.1:3180',
       }
     : {}),
-  /** The Assistants runtime uses the OpenAI SDK directly, outside the agents run hook. */
-  ASSISTANTS_API_KEY: 'e2e-mock-assistants-key',
-  ASSISTANTS_BASE_URL: `http://127.0.0.1:${ASSISTANTS_PORT}/v1`,
-  ASSISTANTS_MODELS: 'gpt-4o-mini',
   /** The Flux tool talks to the fake BFL endpoint started below. */
   FLUX_API_KEY: 'e2e-flux-key',
   FLUX_API_BASE_URL: `http://127.0.0.1:${FLUX_PORT}`,
@@ -298,6 +297,15 @@ function writeRuntimeMockConfig() {
     process.env.E2E_MODEL_SPECS_ENFORCE === 'true'
       ? template.replace('\n  enforce: false\n', '\n  enforce: true\n')
       : template;
+  if (process.env.E2E_FIXED_CHAT_RACE === 'true') {
+    config = config.replace(
+      '    minIntervalMinutes: 1',
+      '    minIntervalMinutes: 1\n    fixed: true\n    fixedDispatch: true',
+    );
+  }
+  if (process.env.E2E_SESSION_HANDOFF === 'true') {
+    config += '\nsessionHandoff: true\n';
+  }
   if (process.env.E2E_GRAPH_SUBAGENTS === 'true') {
     config = config.replace(
       '    toolApproval:\n      enabled: true',
@@ -421,6 +429,16 @@ function writeRuntimeMockConfig() {
     .replace('# __E2E_MCP_APPS_SETTING__', mcpAppsConfig.setting)
     .replace('# __E2E_MCP_APPS_ALLOWED_DOMAIN__', mcpAppsConfig.allowedDomain)
     .replace('# __E2E_MCP_APPS_SERVER__', mcpAppsConfig.server)
+    .replace(
+      '# __E2E_MCP_ALLOWED_ADDRESSES__',
+      [
+        ...(enableDynamicMcp ? ['127.0.0.1:8766'] : []),
+        ...(enableMcpApps ? [`127.0.0.1:${MCP_APP_PORT}`] : []),
+        ...(process.env.E2E_MCP_CONNECTION_STATUS === 'true' ? ['127.0.0.1:28769'] : []),
+      ]
+        .map((address) => `- ${address}`)
+        .join('\n    '),
+    )
     .replace('# __E2E_MCP_APP_RATE_LIMITS__', mcpAppsRateLimits);
   const codeBridgeURL = process.env.E2E_CODE_BRIDGE_URL;
   const codeBridgePairing = process.env.E2E_CODE_BRIDGE_ADMIN_TOKEN
@@ -460,6 +478,9 @@ function writeRuntimeMockConfig() {
    *  port: the template hard-codes 8889, so an `E2E_LABEL_PORT` override that
    *  moved only the server and its health check would report ready while
    *  every activity-label request went to the wrong port. */
+  const sdkPort = positiveIntegerEnv('E2E_REMOTE_SDK_PORT');
+  if (sdkPort != null)
+    config = config.replace('127.0.0.1:8804/sdk', '127.0.0.1:' + sdkPort + '/sdk');
   if (LABEL_PORT !== '8889') {
     config = config.split('127.0.0.1:8889').join(`127.0.0.1:${LABEL_PORT}`);
   }
@@ -472,6 +493,7 @@ function writeRuntimeMockConfig() {
   if (MCP_OAUTH_PORT !== '8767') {
     config = config.split('127.0.0.1:8767').join(`127.0.0.1:${MCP_OAUTH_PORT}`);
   }
+  config = config.replace('artifacts.localhost:3180', `artifacts.localhost:${baseUrlObject.port}`);
   config = config.replace(httpMcpPlaceholder, `http://127.0.0.1:${MCP_HTTP_PORT}/mcp`);
   fs.mkdirSync(path.dirname(configPath), { recursive: true });
   fs.writeFileSync(configPath, config);
@@ -634,6 +656,8 @@ export default defineConfig({
   expect: {
     timeout: 10000,
   },
+  /** The tooling specs open no page and need no server: `playwright.config.tooling.ts` runs
+   *  them in a path-filtered job of their own, so every lane here leaves them out. */
   projects: serialProjects(
     {
       name: chromiumChannel ?? 'chromium',
@@ -643,6 +667,7 @@ export default defineConfig({
       },
     },
     path.resolve(__dirname, 'specs/mock'),
+    tooling,
   ),
   webServer: [
     {
@@ -707,16 +732,6 @@ export default defineConfig({
       reuseExistingServer: false,
     },
     {
-      // Stateful provider-boundary fake for Assistant CRUD and streamed runs.
-      command: `node ${assistantsServerPath}`,
-      cwd: rootPath,
-      env: { ...process.env, E2E_ASSISTANTS_PORT: ASSISTANTS_PORT },
-      url: `http://127.0.0.1:${ASSISTANTS_PORT}/`,
-      stdout: 'pipe',
-      timeout: 60_000,
-      reuseExistingServer: false,
-    },
-    {
       // Fake BFL endpoint for the Flux tool (FLUX_API_BASE_URL).
       command: `node ${fluxServerPath}`,
       cwd: rootPath,
@@ -773,7 +788,9 @@ export default defineConfig({
       env: {
         ...process.env,
         E2E_BASE_URL: baseURL,
-        ...(replicaCount === 1 ? { SCHEDULES_SINGLE_PROCESS: 'true' } : {}),
+        ...(replicaCount === 1
+          ? { SCHEDULES_SINGLE_PROCESS: 'true', E2E_SCHEDULE_TICK: 'true' }
+          : {}),
       },
       url: new URL('/readyz', baseURL).href,
       stdout: 'pipe',

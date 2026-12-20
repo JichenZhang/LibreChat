@@ -6,8 +6,10 @@ import {
   ContentTypes,
   FileSources,
   isConfiguredSender,
+  lockArtifactResult,
+  holdsArtifactContent,
 } from 'librechat-data-provider';
-import type { AnyKeys, FilterQuery, Model } from 'mongoose';
+import type { AnyKeys, QueryFilter, Model } from 'mongoose';
 import type { SchemaWithMeiliMethods } from '~/models/plugins/mongoMeili';
 import type * as t from '~/types';
 import {
@@ -20,6 +22,7 @@ import { hideTrashedMessageFiles } from './messageFiles';
 import { isValidObjectIdString } from '~/utils/objectId';
 import { CLIENT_MESSAGE_SELECT } from './messageSelect';
 import { MEILI_SEARCH_LIMIT } from '~/common/search';
+import { applySharedParents } from './shareParents';
 import { buildIndexWithRetry } from '~/utils/retry';
 import { holdFiles, holdScope } from './fileHolds';
 import logger from '~/config/winston';
@@ -33,6 +36,40 @@ class ShareServiceError extends Error {
   }
 }
 
+/**
+ * A shared read is two queries, and a playground insert can move edges between them. The reload
+ * is a bound on an internal race, not a deployment lever: a window lasts milliseconds, so a few
+ * attempts settle it, and the bound only stops a livelock (as the `attempt < 2` bound in the
+ * playground history read does). Fork and file-backfill reads run without request config, so a
+ * configurable value would not reach every caller.
+ */
+const SHARE_SETTLE_ATTEMPTS = 5;
+
+/** Reloads a share until its version holds across the read of its messages. A writer can fence
+ *  a share that was unfenced when loaded, so every share is rechecked. */
+async function loadSettledShare<T extends { _id?: Types.ObjectId; __v?: number }>(
+  SharedLink: Model<t.ISharedLink>,
+  load: () => Promise<T | null>,
+): Promise<T | null> {
+  for (let attempt = 0; attempt < SHARE_SETTLE_ATTEMPTS; attempt++) {
+    const share = await load();
+    if (!share) {
+      return null;
+    }
+    const current = await SharedLink.findOne({ _id: share._id }).select('__v').lean();
+    if (!current) {
+      return null;
+    }
+    if (current.__v === share.__v) {
+      return share;
+    }
+  }
+  throw new ShareServiceError(
+    'Shared history is changing. Please retry.',
+    'SHARE_REVISION_MISMATCH',
+  );
+}
+
 const EXPECTED_SHARE_REJECTION_CODES = new Set(['TARGET_MESSAGE_NOT_FOUND', 'NO_MESSAGES']);
 
 type ShareKey = { conversationId: string; user: string; targetMessageId?: string };
@@ -41,7 +78,7 @@ type ShareKey = { conversationId: string; user: string; targetMessageId?: string
  * The active links that hold a create's key: every link in the conversation for a whole-chat
  * key, as the existence check reads it, or the links of the same message.
  */
-const keyFilter = (key: ShareKey): FilterQuery<t.ISharedLink> => ({
+const keyFilter = (key: ShareKey): QueryFilter<t.ISharedLink> => ({
   conversationId: key.conversationId,
   user: key.user,
   ...activeExpirationFilter<t.ISharedLink>(),
@@ -249,7 +286,7 @@ function sanitizeSharedAttachments(attachments: unknown): t.SharedFile[] | undef
 /**
  * Sources backed by a durable stored object that the share-scoped routes can
  * stream with only `storageKey`/`filepath` + the request. Sources requiring
- * owner-specific credentials (openai/azure assistants, execute_code, vectordb,
+ * owner-specific credentials (legacy provider files, execute_code, vectordb,
  * OCR/parser pipelines) are skipped — those files degrade to a 404 in the share
  * view. Text-source files are eligible because the share route serves their
  * database-backed extracted text instead of the deleted Multer temp path.
@@ -415,7 +452,7 @@ function buildSharedLinksCursorClauses(
   cursor: SharedLinksCursor,
   sortBy: string,
   descending: boolean,
-): FilterQuery<t.ISharedLink>[] {
+): QueryFilter<t.ISharedLink>[] {
   const op = descending ? '$lt' : '$gt';
   const boundaryId = { [op]: new Types.ObjectId(cursor.id) };
 
@@ -423,24 +460,21 @@ function buildSharedLinksCursorClauses(
     /* Descending puts the titleless rows last, so only their own tail remains;
        ascending puts them first, so every titled row still follows. */
     return descending
-      ? [{ [sortBy]: null, _id: boundaryId } as FilterQuery<t.ISharedLink>]
-      : [
-          { [sortBy]: null, _id: boundaryId } as FilterQuery<t.ISharedLink>,
-          { [sortBy]: { $ne: null } } as FilterQuery<t.ISharedLink>,
-        ];
+      ? [{ [sortBy]: null, _id: boundaryId }]
+      : [{ [sortBy]: null, _id: boundaryId }, { [sortBy]: { $ne: null } }];
   }
 
   const primaryValue = sortBy === 'createdAt' ? new Date(cursor.primary) : cursor.primary;
-  const clauses: FilterQuery<t.ISharedLink>[] = [
-    { [sortBy]: { [op]: primaryValue } } as FilterQuery<t.ISharedLink>,
-    { [sortBy]: primaryValue, _id: boundaryId } as FilterQuery<t.ISharedLink>,
+  const clauses: QueryFilter<t.ISharedLink>[] = [
+    { [sortBy]: { [op]: primaryValue } },
+    { [sortBy]: primaryValue, _id: boundaryId },
   ];
 
   /* `$lt`/`$gt` are type-bracketed: compared against a string they never match a
      missing field. Descending sorts those rows after every title, so they need a
      clause of their own or the page after the last title comes back empty. */
   if (descending && typeof primaryValue === 'string') {
-    clauses.push({ [sortBy]: null } as FilterQuery<t.ISharedLink>);
+    clauses.push({ [sortBy]: null });
   }
 
   return clauses;
@@ -486,7 +520,7 @@ function showsConfiguredSender(message: t.IMessage): boolean {
  */
 async function persistBackfilledSnapshots(
   SharedLink: Model<t.ISharedLink>,
-  filter: FilterQuery<t.ISharedLink>,
+  filter: QueryFilter<t.ISharedLink>,
   version: number | undefined,
   fileSnapshots: t.SharedFileSnapshot[],
 ): Promise<t.SharedFileSnapshot[]> {
@@ -537,7 +571,7 @@ function snapshotMatchesCurrentVersion(
  */
 async function enrichSnapshotDeliveryPaths(
   mongoose: typeof import('mongoose'),
-  share: t.ISharedLink & { messages: t.IMessage[] },
+  share: Omit<t.ISharedLink, 'messages'> & { messages: t.IMessage[] },
 ): Promise<{ snapshots: t.SharedFileSnapshot[]; changed: boolean }> {
   const existing = share.fileSnapshots ?? [];
   const missingIds = new Set(
@@ -618,12 +652,52 @@ function applyShareFileRoute(
   return next;
 }
 
+/** What a call to an artifact tool keeps: which call it was, how it ended and where it stands. */
+const ARTIFACT_CALL_FIELDS = [
+  'id',
+  'type',
+  'name',
+  'stepId',
+  'agentId',
+  'groupId',
+  'progress',
+  'runStepStatus',
+  'runStepDurationMs',
+] as const;
+
+function pickFields(source: Record<string, unknown>): Record<string, unknown> {
+  const picked: Record<string, unknown> = {};
+  for (const field of ARTIFACT_CALL_FIELDS) {
+    if (source[field] !== undefined) {
+      picked[field] = source[field];
+    }
+  }
+  return picked;
+}
+
 /**
- * A skill call's `skillId` names a record in the author's library, which a shared view never
- * opens, so a link (and a copy continued from it) carries only the output the call recorded.
- * Subagent transcripts nest calls of their own. Returns the same array when no call has one.
+ * Sharing a chat does not share the artifacts in it: the person may not even be allowed to. So the
+ * call is put together anew from the fields above and the artifact's title, kind and version, and a
+ * field that is added to it later stays out until it is listed. The empty arguments are there for
+ * a copy of the chat, because providers refuse a call without any.
  */
-function withoutSkillIds(content: unknown[]): unknown[] {
+function lockArtifactCall(
+  part: Record<string, unknown>,
+  call: Record<string, unknown>,
+): Record<string, unknown> {
+  return {
+    ...pickFields(part),
+    tool_call: { ...pickFields(call), args: '{}', output: lockArtifactResult(call.output) },
+  };
+}
+
+/**
+ * Calls as everyone with the link may see them. A skill call's `skillId` names a record in the
+ * author's library, which a shared view never opens, so a link (and a copy continued from it)
+ * carries only the output the call recorded. Artifacts are locked (see `lockArtifactCall`).
+ * Subagent transcripts nest calls of their own. Returns the same array when nothing changes.
+ */
+function toPublicCalls(content: unknown[]): unknown[] {
   let result: unknown[] | null = null;
   for (let i = 0; i < content.length; i++) {
     const part = content[i] as Record<string, unknown> | null | undefined;
@@ -631,9 +705,19 @@ function withoutSkillIds(content: unknown[]): unknown[] {
     if (part == null || call == null || typeof call !== 'object') {
       continue;
     }
-    const { skillId, subagent_content: transcript, ...rest } = call as Record<string, unknown>;
-    const nested = Array.isArray(transcript) ? withoutSkillIds(transcript) : transcript;
-    if (skillId === undefined && nested === transcript) {
+    const {
+      skillId,
+      skillLearning,
+      subagent_content: transcript,
+      ...rest
+    } = call as Record<string, unknown>;
+    if (holdsArtifactContent(rest.name)) {
+      result ??= [...content];
+      result[i] = lockArtifactCall(part, rest);
+      continue;
+    }
+    const nested = Array.isArray(transcript) ? toPublicCalls(transcript) : transcript;
+    if (skillId === undefined && skillLearning === undefined && nested === transcript) {
       continue;
     }
     result ??= [...content];
@@ -650,8 +734,8 @@ function withoutSkillIds(content: unknown[]): unknown[] {
  * refs as a message's top-level `files`, so they follow the identical share
  * policy: dropped entirely when files are excluded from the link, sanitized and
  * rewritten to the share-scoped route (with anonymized ids) when included.
- * Skill calls lose their `skillId` (see `withoutSkillIds`). Returns the original
- * array untouched when nothing changed.
+ * Skill calls lose their `skillId` and artifacts are locked (see `toPublicCalls`). Returns
+ * the original array untouched when nothing changed.
  */
 export function anonymizeSharedContent(
   content: unknown[] | undefined,
@@ -671,7 +755,7 @@ export function anonymizeSharedContent(
   }
 
   let result: unknown[] | null = null;
-  const sanitized = withoutSkillIds(
+  const sanitized = toPublicCalls(
     sanitizeUIResourceContent(content, params.sanitizeUIResourceMarkers === true) as unknown[],
   );
   if (sanitized !== content) {
@@ -706,7 +790,7 @@ export function anonymizeSharedContent(
 }
 
 /**
- * Only surface a model name when it is an (already-anonymized) assistant id;
+ * Anonymize historical provider assistant ids;
  * otherwise omit it so the underlying provider/model is not disclosed.
  */
 function anonymizeSharedModel(
@@ -794,6 +878,7 @@ function anonymizeMessages(
         anonymizeMessageId(message.parentMessageId || ''),
       conversationId: newConvoId,
       sender: message.sender,
+      ...(message.playgroundOrigin === true && { playgroundOrigin: true }),
       text:
         message.isCreatedByUser === false
           ? stripMessageUIResourceMarkers(message.text, message.error)
@@ -1278,22 +1363,25 @@ export function createShareMethods(mongoose: typeof import('mongoose')): {
         ? SharedLink.findOne({ _id: shareObjectId, ...activeExpirationFilter<t.ISharedLink>() })
         : SharedLink.findOne({ shareId, ...activeExpirationFilter<t.ISharedLink>() });
 
-      const share = (await query
-        .populate({
-          path: 'messages',
-          select: `${CLIENT_MESSAGE_SELECT.replace(' -privateTextTokens', '')} +privateTextTokens`,
-        })
-        .select(includeSpec ? '+spec' : '')
-        .lean()) as (t.ISharedLink & { messages: t.IMessage[] }) | null;
+      const share = await loadSettledShare(SharedLink, () =>
+        query
+          .clone()
+          .populate({
+            path: 'messages',
+            select: `${CLIENT_MESSAGE_SELECT.replace(' -privateTextTokens', '')} +privateTextTokens`,
+          })
+          .select(includeSpec ? '+spec' : '')
+          .lean<Omit<t.ISharedLink, 'messages'> & { messages: t.IMessage[] }>(),
+      );
 
       if (!share?.conversationId) {
         return null;
       }
 
       /** Filtered messages based on targetMessageId if present (branch-specific sharing) */
-      let messagesToShare: t.IMessage[] = share.messages;
+      let messagesToShare: t.IMessage[] = applySharedParents(share.messages, share.publicParents);
       if (share.targetMessageId && !share.fixedMessageSet) {
-        messagesToShare = getMessagesUpToTarget(share.messages, share.targetMessageId);
+        messagesToShare = getMessagesUpToTarget(messagesToShare, share.targetMessageId);
       }
 
       // Keep anonymous ids consistent within a response without retaining a
@@ -1431,7 +1519,7 @@ export function createShareMethods(mongoose: typeof import('mongoose')): {
     try {
       const SharedLink = mongoose.models.SharedLink as Model<t.ISharedLink>;
       const Conversation = mongoose.models.Conversation as SchemaWithMeiliMethods;
-      const query: FilterQuery<t.ISharedLink> = {
+      const query: QueryFilter<t.ISharedLink> = {
         user,
         ...activeExpirationFilter<t.ISharedLink>(),
       };
@@ -1446,7 +1534,7 @@ export function createShareMethods(mongoose: typeof import('mongoose')): {
           query.$and = [
             {
               $or: buildSharedLinksCursorClauses(cursor, sortBy, sortDirection === 'desc'),
-            } as FilterQuery<t.ISharedLink>,
+            },
           ];
         } else {
           query[sortBy] = { [op]: pageParam };
@@ -1469,7 +1557,9 @@ export function createShareMethods(mongoose: typeof import('mongoose')): {
             };
           }
 
-          const conversationIds = searchResults.hits.map((hit) => hit.conversationId);
+          const conversationIds = searchResults.hits.flatMap(({ conversationId }) =>
+            typeof conversationId === 'string' ? [conversationId] : [],
+          );
           query['conversationId'] = { $in: conversationIds };
         } catch (searchError) {
           logger.error('[getSharedLinks] Meilisearch error', {
@@ -1617,7 +1707,9 @@ export function createShareMethods(mongoose: typeof import('mongoose')): {
           .select('-_id -__v -user')
           .lean() as Promise<t.ISharedLink | null>,
         Conversation.findOne({ conversationId, user })
-          .select('title spec +messageDeletionInProgress -_id')
+          .select(
+            'title spec messageHistoryRevision +messageDeletionInProgress +playgroundPublication +playgroundSequence -_id',
+          )
           .lean(),
       ]);
 
@@ -1638,7 +1730,7 @@ export function createShareMethods(mongoose: typeof import('mongoose')): {
         );
       }
 
-      if (conversation.messageDeletionInProgress) {
+      if (conversation.messageDeletionInProgress || conversation.playgroundPublication) {
         throw new ShareServiceError(
           'Shared history is changing. Please retry.',
           'SHARE_REVISION_MISMATCH',
@@ -1693,6 +1785,9 @@ export function createShareMethods(mongoose: typeof import('mongoose')): {
           shareId,
           conversationId,
           messages: conversationMessages,
+          ...(conversation.playgroundSequence && {
+            playgroundFence: conversation.playgroundSequence,
+          }),
           title,
           spec: conversation.spec || undefined,
           user,
@@ -1703,6 +1798,22 @@ export function createShareMethods(mongoose: typeof import('mongoose')): {
         },
         key,
       );
+
+      const stable = await Conversation.exists({
+        user,
+        conversationId,
+        messageHistoryRevision: conversation.messageHistoryRevision ?? null,
+        playgroundSequence: conversation.playgroundSequence ?? null,
+        messageDeletionInProgress: null,
+        playgroundPublication: null,
+      });
+      if (!stable) {
+        await SharedLink.deleteOne({ _id: created._id, shareId });
+        throw new ShareServiceError(
+          'Shared history is changing. Please retry.',
+          'SHARE_REVISION_MISMATCH',
+        );
+      }
 
       if (await hasActiveRival(SharedLink, created, key)) {
         await SharedLink.deleteOne({ _id: created._id });
@@ -1811,9 +1922,9 @@ export function createShareMethods(mongoose: typeof import('mongoose')): {
       const Conversation = mongoose.models.Conversation as Model<t.IConversation>;
       const key = { conversationId: share.conversationId, user };
       const conversation = await Conversation.findOne(key)
-        .select('spec +messageDeletionInProgress -_id')
+        .select('spec +messageDeletionInProgress +playgroundPublication -_id')
         .lean();
-      if (conversation?.messageDeletionInProgress) {
+      if (conversation?.messageDeletionInProgress || conversation?.playgroundPublication) {
         throw new ShareServiceError(
           'Shared history is changing. Please retry.',
           'SHARE_REVISION_MISMATCH',
@@ -1871,6 +1982,8 @@ export function createShareMethods(mongoose: typeof import('mongoose')): {
       // update can't keep serving stale file ids that the update dropped.
       const unset = {
         fixedMessageSet: 1,
+        publicParents: 1,
+        playgroundSnapshot: 1,
         ...(expiredAt === null ? { expiredAt: 1 } : {}),
         ...(snapshotFiles ? {} : { fileSnapshots: 1 }),
         ...(spec ? {} : { spec: 1 }),
@@ -1910,7 +2023,7 @@ export function createShareMethods(mongoose: typeof import('mongoose')): {
         { _id: share._id, shareId, user, __v: share.__v ?? { $exists: false } },
         update,
         {
-          new: true,
+          returnDocument: 'after',
           upsert: false,
           runValidators: true,
         },
@@ -2028,18 +2141,20 @@ export function createShareMethods(mongoose: typeof import('mongoose')): {
   ): Promise<t.SharedFileSnapshot | t.SharedFileSnapshot[] | null> {
     try {
       const SharedLink = mongoose.models.SharedLink as Model<t.ISharedLink>;
-      const share = (await SharedLink.findOne({
-        shareId,
-        ...activeExpirationFilter<t.ISharedLink>(),
-      })
-        .populate({ path: 'messages', select: '-_id -__v -user' })
-        .lean()) as (t.ISharedLink & { messages: t.IMessage[] }) | null;
+      const share = await loadSettledShare(SharedLink, () =>
+        SharedLink.findOne({
+          shareId,
+          ...activeExpirationFilter<t.ISharedLink>(),
+        })
+          .populate({ path: 'messages', select: '-_id -__v -user' })
+          .lean<Omit<t.ISharedLink, 'messages'> & { messages: t.IMessage[] }>(),
+      );
 
       if (!share) {
         return null;
       }
 
-      let messages: t.IMessage[] = share.messages ?? [];
+      let messages: t.IMessage[] = applySharedParents(share.messages ?? [], share.publicParents);
       if (share.targetMessageId && !share.fixedMessageSet) {
         messages = getMessagesUpToTarget(messages, share.targetMessageId);
       }

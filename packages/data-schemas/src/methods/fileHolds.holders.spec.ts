@@ -98,7 +98,7 @@ describe('a chat project that lists an upload', () => {
     await methods.addChatProjectFile(owner, id, file);
     await methods.addChatProjectFile(owner, id, undated);
 
-    expect((await methods.getChatProject(owner, id))?.file_ids).toEqual([file, undated]);
+    expect((await methods.getOwnedChatProject(owner, id))?.file_ids).toEqual([file, undated]);
     expect(await state(file)).toEqual({ expiredAt: null, retentionHold: early });
     expect(await state(undated)).toEqual({ expiredAt: null, retentionHold: null });
   });
@@ -110,18 +110,21 @@ describe('a chat project attach that fails', () => {
     const project = await methods.createChatProject(owner, { name: 'Docs' });
     const id = project._id!.toString();
     const bulkWrite = File.bulkWrite.bind(File);
+    /** Each pass finds the deadline moved to an instant no earlier pass read, so none can settle. */
+    const later = Date.now() + 5 * DAY;
+    let moved = 0;
     jest
       .spyOn(File, 'bulkWrite')
       .mockImplementation(((...args: Parameters<typeof bulkWrite>) =>
         File.updateOne(
           { file_id: file },
-          { $set: { expiredAt: new Date(Date.now() + 5 * DAY + Math.random() * 1000) } },
+          { $set: { expiredAt: new Date(later + ++moved) } },
           { timestamps: false },
         ).then(() => bulkWrite(...args))) as unknown as typeof File.bulkWrite);
 
     await expect(methods.addChatProjectFile(owner, id, file)).rejects.toThrow('did not settle');
 
-    expect((await methods.getChatProject(owner, id))?.file_ids ?? []).toEqual([]);
+    expect((await methods.getOwnedChatProject(owner, id))?.file_ids ?? []).toEqual([]);
   });
 });
 

@@ -1,7 +1,9 @@
+import { MANUAL_SUBSCRIPTION_EVENT } from 'librechat-data-provider';
 import type { EventActivityOutcome } from 'librechat-data-provider';
-import type { FilterQuery } from 'mongoose';
+import type { QueryFilter } from 'mongoose';
 import type { EventLogRecord } from '~/models/eventLog';
 import { EVENT_LOG_LABEL_MAX_LENGTH, EVENT_LOG_URL_MAX_LENGTH } from '~/models/eventLog';
+import { tenantPartitionFilter } from '~/models/plugins/tenantIsolation';
 import { runAsSystem, tenantStorage } from '~/config/tenantContext';
 import { tenantSafeBulkWrite } from '~/utils/tenantBulkWrite';
 import { createAgentEventLogModel } from '~/models/eventLog';
@@ -36,7 +38,7 @@ export type EventLogDecision =
   | (EventLogDraft & { outcome: 'skipped'; reason: string; rule?: number });
 
 /** How a claimed event ended up: queued under a delivery key, a replay, or not queued. */
-export interface EventLogSettlement {
+interface RoutedEventSettlement {
   key: string;
   outcome: Extract<EventActivityOutcome, 'queued' | 'duplicate' | 'failed'>;
   delivery?: string;
@@ -44,6 +46,10 @@ export interface EventLogSettlement {
   /** Whether what was queued started a conversation or continued one, once that is known. */
   mode?: 'start' | 'continue';
 }
+
+export type EventLogSettlement =
+  | RoutedEventSettlement
+  | { key: string; outcome: 'skipped'; delivery: string };
 
 /** One entry as an owner's read is handed it. */
 export type EventLogEntry = Omit<EventLogRecord, 'user' | 'tenantId' | 'expiresAt'> & {
@@ -56,11 +62,15 @@ export interface EventLogCursor {
   key: string;
 }
 
-export interface EventLogScope {
-  subscription: string;
-  /** The subscription's owner; absent for a reader allowed every owner's entries. */
-  owner?: string;
-}
+/**
+ * Whose entries a read covers: one subscription's (its owner's, or every owner's for a reader
+ * allowed them), every subscription of one owner, or every entry of the caller's tenant
+ * partition for a reader allowed all of them. There is no scope with nothing named.
+ */
+export type EventLogScope =
+  | { subscription: string; owner?: string }
+  | { owner: string; subscription?: undefined }
+  | { tenant: true };
 
 export type EventLogs = {
   /**
@@ -70,6 +80,8 @@ export type EventLogs = {
    * so an event that once continued a chat cannot start another when it is delivered again.
    */
   decide: (decisions: readonly EventLogDecision[]) => Promise<Set<string>>;
+  /** Records an accepted manual delivery once, independently of its execution outcome. */
+  recordManual: (draft: EventLogDraft, delivery: string) => Promise<void>;
   /** Writes how each claimed event ended up, in one round trip. */
   settle: (settlements: readonly EventLogSettlement[]) => Promise<void>;
   /**
@@ -79,7 +91,7 @@ export type EventLogs = {
    */
   list: (
     scope: EventLogScope,
-    page: { before?: EventLogCursor; limit: number },
+    page: { before?: EventLogCursor; limit: number; connections?: readonly string[] },
   ) => Promise<EventLogEntry[]>;
   /** Removes one owner's subscription's entries, as the subscription itself is removed. */
   forget: (subscription: string, owner: string) => Promise<void>;
@@ -192,32 +204,60 @@ export function createEventLogs(mongoose: typeof import('mongoose')): EventLogs 
     return handled;
   }
 
+  async function recordManual(draft: EventLogDraft, delivery: string): Promise<void> {
+    await indexed();
+    await within(draft.tenantId ?? null, async () => {
+      try {
+        await Model.updateOne(
+          { key: draft.key, tenantId: draft.tenantId ?? null },
+          { $setOnInsert: { ...stored(draft), outcome: 'queued', mode: 'start', delivery } },
+          { upsert: true },
+        );
+      } catch (error) {
+        // The same delivery can be reclaimed while an earlier write is in flight.
+        if ((error as { code?: number })?.code !== DUPLICATE_KEY) throw error;
+      }
+    });
+  }
+
   async function settle(settlements: readonly EventLogSettlement[]): Promise<void> {
     if (settlements.length === 0) return;
     // A key names one entry wherever it is, so this is written as the system.
     await runAsSystem(async () => {
       await tenantSafeBulkWrite(
         Model,
-        settlements.map(({ key, outcome, delivery, reason, mode }) => ({
-          updateOne: {
-            // Queued takes over from whatever a racing or earlier settlement wrote; anything
-            // else settles only an entry still pending.
-            filter:
-              outcome === 'queued'
-                ? { key, outcome: { $ne: 'queued' } }
-                : { key, outcome: 'pending' },
-            update: {
-              $set: {
-                outcome,
-                ...(delivery != null && { delivery }),
-                ...(reason != null && { reason }),
-                ...(mode != null && { mode }),
+        settlements.map((settlement) => {
+          const { key, outcome, delivery } = settlement;
+          if (outcome === 'skipped') {
+            return {
+              updateOne: {
+                filter: { key, delivery, type: MANUAL_SUBSCRIPTION_EVENT, outcome: 'queued' },
+                update: { $set: { outcome } },
               },
-              // A queued run supersedes why an earlier settlement said it was not queued.
-              ...(outcome === 'queued' && { $unset: { reason: 1, rule: 1 } }),
+            };
+          }
+          const { reason, mode } = settlement;
+          return {
+            updateOne: {
+              // Queued takes over from whatever a racing or earlier settlement wrote; anything
+              // else settles only an entry still pending.
+              filter:
+                outcome === 'queued'
+                  ? { key, outcome: { $ne: 'queued' } }
+                  : { key, outcome: 'pending' },
+              update: {
+                $set: {
+                  outcome,
+                  ...(delivery != null && { delivery }),
+                  ...(reason != null && { reason }),
+                  ...(mode != null && { mode }),
+                },
+                // A queued run supersedes why an earlier settlement said it was not queued.
+                ...(outcome === 'queued' && { $unset: { reason: 1, rule: 1 } }),
+              },
             },
-          },
-        })),
+          };
+        }),
         { ordered: false },
       );
     });
@@ -225,16 +265,30 @@ export function createEventLogs(mongoose: typeof import('mongoose')): EventLogs 
 
   async function list(
     scope: EventLogScope,
-    page: { before?: EventLogCursor; limit: number },
+    page: { before?: EventLogCursor; limit: number; connections?: readonly string[] },
   ): Promise<EventLogEntry[]> {
-    const { before } = page;
-    const filter: FilterQuery<EventLogRecord> = {
-      subscription: scope.subscription,
-      ...(scope.owner != null && { user: scope.owner }),
-      ...(before != null && {
-        $or: [{ at: { $lt: before.at } }, { at: before.at, key: { $lt: before.key } }],
-      }),
-    };
+    const { before, connections } = page;
+    if (connections?.length === 0) return [];
+    const scoped: QueryFilter<EventLogRecord> =
+      'tenant' in scope
+        ? tenantPartitionFilter('eventLog.list')
+        : {
+            ...tenantPartitionFilter('eventLog.list'),
+            ...(scope.subscription != null && { subscription: scope.subscription }),
+            ...(scope.owner != null && { user: scope.owner }),
+          };
+    // Joined, never spread together: the tenantless partition is itself an `$or`, which the
+    // cursor's `$or` would otherwise replace, dropping the tenant out of the read.
+    const filter: QueryFilter<EventLogRecord> =
+      before == null
+        ? scoped
+        : {
+            $and: [
+              scoped,
+              { $or: [{ at: { $lt: before.at } }, { at: before.at, key: { $lt: before.key } }] },
+            ],
+          };
+    if (connections != null) filter.connection = { $in: connections };
     const rows = await Model.find(filter)
       .sort({ at: -1, key: -1 })
       .limit(page.limit)
@@ -247,7 +301,7 @@ export function createEventLogs(mongoose: typeof import('mongoose')): EventLogs 
     await Model.deleteMany({ subscription, user: owner });
   }
 
-  return { decide, settle, list, forget };
+  return { decide, recordManual, settle, list, forget };
 }
 
 /** Runs a write inside one tenant, or as the system for a tenantless subscription's entries. */

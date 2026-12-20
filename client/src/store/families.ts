@@ -1,5 +1,6 @@
 import { useEffect } from 'react';
 import { createSearchParams } from 'react-router-dom';
+import { isRetiredEndpoint } from 'librechat-data-provider';
 import { LocalStorageKeys, isEphemeralAgentId, Constants } from 'librechat-data-provider';
 import {
   atom,
@@ -17,6 +18,7 @@ import {
   storeEndpointSettings,
   logger,
 } from '~/utils';
+import { EDITOR_PARAMS } from '~/components/Workspace/Editor/params';
 import { useSetConvoContext } from '~/Providers/SetConvoContext';
 
 const conversationByIndex = atomFamily<TConversation | null, string | number>({
@@ -35,12 +37,6 @@ const conversationByIndex = atomFamily<TConversation | null, string | number>({
         // A dedicated same-origin Help frame shares storage with work chats.
         // It must never replace the user's ordinary model-selection intent.
         if (newValue.gardenHelp !== true) {
-          if (newValue?.assistant_id != null && newValue.assistant_id) {
-            localStorage.setItem(
-              `${LocalStorageKeys.ASST_ID_PREFIX}${index}${newValue.endpoint}`,
-              newValue.assistant_id,
-            );
-          }
           if (newValue?.agent_id != null && !isEphemeralAgentId(newValue.agent_id)) {
             localStorage.setItem(`${LocalStorageKeys.AGENT_ID_PREFIX}${index}`, newValue.agent_id);
           }
@@ -77,6 +73,14 @@ const conversationByIndex = atomFamily<TConversation | null, string | number>({
           if (newValue.chatProjectId) {
             newParams.set('projectId', newValue.chatProjectId);
           }
+          /* The editor dialog's params ride along, so a reload still opens it. */
+          const current = new URLSearchParams(window.location.search);
+          for (const key of EDITOR_PARAMS) {
+            const value = current.get(key);
+            if (value != null) {
+              newParams.set(key, value);
+            }
+          }
           const searchParams = createSearchParams(newParams);
           const url = `${window.location.pathname}?${searchParams.toString()}`;
           /** Mirror, not navigation: Back-worthy entries are minted by real
@@ -107,8 +111,10 @@ const conversationEndpointByIndex = selectorFamily<EModelEndpoint | null, string
   key: 'conversationEndpointByIndex',
   get:
     (index: string | number) =>
-    ({ get }) =>
-      get(conversationByIndex(index))?.endpoint ?? null,
+    ({ get }) => {
+      const endpoint = get(conversationByIndex(index))?.endpoint ?? null;
+      return isRetiredEndpoint(endpoint) ? null : (endpoint as EModelEndpoint | null);
+    },
 });
 
 /** Returns `endpointType ?? endpoint`, matching the effective endpoint used for feature gating. */
@@ -118,7 +124,10 @@ const effectiveEndpointByIndex = selectorFamily<EModelEndpoint | null, string | 
     (index: string | number) =>
     ({ get }) => {
       const convo = get(conversationByIndex(index));
-      return convo?.endpointType ?? convo?.endpoint ?? null;
+      if (isRetiredEndpoint(convo?.endpoint) || isRetiredEndpoint(convo?.endpointType)) {
+        return null;
+      }
+      return (convo?.endpointType ?? convo?.endpoint ?? null) as EModelEndpoint | null;
     },
 });
 
@@ -144,14 +153,6 @@ const conversationAgentIdByIndex = selectorFamily<string | null, string | number
     (index: string | number) =>
     ({ get }) =>
       get(conversationByIndex(index))?.agent_id ?? null,
-});
-
-const conversationAssistantIdByIndex = selectorFamily<string | null, string | number>({
-  key: 'conversationAssistantIdByIndex',
-  get:
-    (index: string | number) =>
-    ({ get }) =>
-      get(conversationByIndex(index))?.assistant_id ?? null,
 });
 
 const activePromptByIndex = atomFamily<string | undefined, string | number | null>({
@@ -300,7 +301,6 @@ export default {
   conversationModelByIndex,
   conversationSpecByIndex,
   conversationAgentIdByIndex,
-  conversationAssistantIdByIndex,
   conversationByKeySelector,
   useClearConvoState,
   useCreateConversationAtom,

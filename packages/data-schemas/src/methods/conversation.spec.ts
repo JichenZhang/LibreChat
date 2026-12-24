@@ -20,11 +20,11 @@ import type {
 } from '../types';
 import { ConversationMethods, createConversationMethods } from './conversation';
 import { tenantStorage, runAsSystem } from '~/config/tenantContext';
-import { createHelpChatMethods } from './help';
 import { createChatProjectMethods } from './chatProject';
 import { MAX_EXCLUDED_FILES } from '~/types/convo';
 import { createResponseStorage } from './response';
 import { createMessageMethods } from './message';
+import { createHelpChatMethods } from './help';
 import { waitForPause } from './test-helpers';
 import { createModels } from '../models';
 

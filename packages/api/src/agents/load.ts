@@ -32,8 +32,8 @@ import { resolveMCPClientCapabilityProfile } from '~/mcp/capabilities';
 import { getLookupConcurrency } from '~/utils/concurrency';
 import { takeAuthorizedPrimaryAgent } from './authorized';
 import { getCustomEndpointConfig } from '~/app/config';
-import { helpConversationId } from '~/help/runtime';
 import { mapWithConcurrency } from '~/utils/promise';
+import { helpConversationId } from '~/help/runtime';
 
 const { mcp_all, mcp_delimiter } = Constants;
 type ModelParametersWithPromptPrefix = AgentModelParameters & { promptPrefix?: string | null };

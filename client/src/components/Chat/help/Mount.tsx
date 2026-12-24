@@ -7,7 +7,7 @@ import { useGetStartupConfig } from '~/data-provider';
 import { useAuthContext, useLocalize } from '~/hooks';
 import useHelpSession from './useHelpSession';
 import { currentWorkSource } from './Source';
-import { setDraft } from '~/utils';
+import { cn, setDraft } from '~/utils';
 
 type Point = { x: number; y: number };
 type Layout = Point & { dock: 'left' | 'right' | null; panel?: Point };
@@ -310,9 +310,8 @@ export default function HelpMount({
             style={{
               width: launcherWidth,
               height: docked ? 64 : 48,
-              touchAction: 'none',
             }}
-            className="garden-help-launcher relative flex items-center justify-center gap-2 rounded-full border border-border-light bg-surface-primary text-sm text-text-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-border-heavy"
+            className="garden-help-launcher border-border-light bg-surface-primary text-text-primary focus-visible:outline-border-heavy relative flex touch-none items-center justify-center gap-2 rounded-full border text-sm focus-visible:outline focus-visible:outline-2"
             {...dragProps}
             onClick={(event) => {
               if (event.detail !== 0 && suppressClick.current) {
@@ -326,8 +325,10 @@ export default function HelpMount({
             {docked && (
               <span
                 aria-hidden="true"
-                className="absolute top-0 flex h-16 w-6 items-center justify-center rounded-xl bg-surface-tertiary text-xl"
-                style={{ [layout.dock === 'left' ? 'left' : 'right']: 0 }}
+                className={cn(
+                  'bg-surface-tertiary absolute top-0 flex h-16 w-6 items-center justify-center rounded-xl text-xl',
+                  layout.dock === 'left' ? 'left-0' : 'right-0',
+                )}
               >
                 ?
               </span>
@@ -342,9 +343,11 @@ export default function HelpMount({
           ref={panel}
           aria-label={localize('com_ui_help_name')}
           hidden={!opened}
-          className="garden-help-panel fixed z-50 flex flex-col overflow-hidden rounded-xl border border-border-light bg-surface-primary text-text-primary"
+          className={cn(
+            'border-border-light bg-surface-primary text-text-primary fixed z-50 flex-col overflow-hidden rounded-xl border',
+            opened ? 'flex' : 'hidden',
+          )}
           style={{
-            display: opened ? 'flex' : 'none',
             left: bounds.x,
             top: view.top + bounds.y,
             width: bounds.width,
@@ -352,7 +355,7 @@ export default function HelpMount({
           }}
         >
           <header
-            className="relative flex h-12 shrink-0 cursor-grab touch-none select-none items-center border-b border-border-light px-2 active:cursor-grabbing"
+            className="border-border-light relative flex h-12 shrink-0 cursor-grab touch-none items-center border-b px-2 select-none active:cursor-grabbing"
             {...dragProps}
             onKeyDown={(event) => {
               if (event.key === 'Escape') close();
@@ -366,7 +369,7 @@ export default function HelpMount({
               aria-label={localize('com_ui_help_window_move')}
               title={localize('com_ui_help_window_move')}
               aria-keyshortcuts="ArrowUp ArrowDown ArrowLeft ArrowRight Home"
-              className="absolute left-1/2 top-1/2 flex size-11 -translate-x-1/2 -translate-y-1/2 cursor-grab items-center justify-center rounded-md text-text-tertiary focus-visible:outline focus-visible:outline-2 focus-visible:outline-border-heavy active:cursor-grabbing"
+              className="text-text-tertiary focus-visible:outline-border-heavy absolute top-1/2 left-1/2 flex size-11 -translate-x-1/2 -translate-y-1/2 cursor-grab items-center justify-center rounded-md focus-visible:outline focus-visible:outline-2 active:cursor-grabbing"
               onKeyDown={moveByKeyboard}
             >
               <GripHorizontal aria-hidden="true" className="size-4" />
@@ -374,7 +377,8 @@ export default function HelpMount({
             <Button
               data-help-control="true"
               variant="ghost"
-              className="size-11 shrink-0 p-0"
+              size="icon"
+              className="size-11 shrink-0"
               aria-label={localize('com_ui_help_expand')}
               title={localize('com_ui_help_expand_hint')}
               onClick={expand}
@@ -384,7 +388,8 @@ export default function HelpMount({
             <Button
               data-help-control="true"
               variant="ghost"
-              className="size-11 shrink-0 p-0"
+              size="icon"
+              className="size-11 shrink-0"
               aria-label={localize('com_ui_close')}
               title={localize('com_ui_close')}
               onClick={close}

@@ -1764,6 +1764,25 @@ describe('fetchModels caching behavior', () => {
     jest.clearAllMocks();
   });
 
+  it('dates only fresh valid provider IDs, never a cache hit, empty response or error', async () => {
+    const onDiscovered = jest.fn();
+    const params = {
+      apiKey: 'key',
+      baseURL: 'https://api.test.com',
+      name: 'TestAPI',
+      onDiscovered,
+    };
+    await fetchModels(params);
+    expect(onDiscovered).toHaveBeenCalledWith(expect.any(Number));
+    mockCacheGet.mockResolvedValueOnce(['old']);
+    expect(await fetchModels(params)).toEqual(['old']);
+    mockedAxios.get.mockResolvedValueOnce({ data: { data: [] } });
+    await fetchModels(params);
+    mockedAxios.get.mockRejectedValueOnce(new Error('offline'));
+    await fetchModels(params);
+    expect(onDiscovered).toHaveBeenCalledTimes(1);
+  });
+
   it('writes fetched models to cache with TTL', async () => {
     await fetchModels({
       apiKey: 'key',

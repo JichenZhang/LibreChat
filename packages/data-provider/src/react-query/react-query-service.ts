@@ -199,22 +199,33 @@ export const useGetModelsQuery = (
   });
 };
 
+/** Keep the shared models query's original shape and order for default selection. */
+export async function loadPickerModels(
+  client: QueryClient,
+  endpoint: string,
+  signal?: AbortSignal,
+): Promise<t.TModelsConfig> {
+  const { ids, firstSeen } = await dataService.getPickerModels(endpoint);
+  if (!signal?.aborted) {
+    client.setQueryData([QueryKeys.modelFirstSeen, endpoint], firstSeen);
+  }
+  return { [endpoint]: ids };
+}
+
 export const useGetEndpointModelsQuery = (
   endpoint: string,
   config?: UseQueryOptions<t.TModelsConfig>,
 ): QueryObserverResult<t.TModelsConfig> => {
-  return useQuery<t.TModelsConfig>(
-    [QueryKeys.models, endpoint],
-    () => dataService.getModels(endpoint),
-    {
-      refetchOnWindowFocus: false,
-      refetchOnReconnect: false,
-      refetchOnMount: false,
-      staleTime: Infinity,
-      ...config,
-      enabled: endpoint.length > 0 && config?.enabled !== false,
-    },
-  );
+  return useQuery<t.TModelsConfig>({
+    queryFn: () => dataService.getModels(endpoint),
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+    refetchOnMount: false,
+    staleTime: Infinity,
+    ...config,
+    queryKey: [QueryKeys.models, endpoint],
+    enabled: endpoint.length > 0 && config?.enabled !== false,
+  });
 };
 
 export const useCreatePresetMutation = (): UseMutationResult<

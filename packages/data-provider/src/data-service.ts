@@ -985,6 +985,17 @@ export const getModels = async (endpoint?: string): Promise<t.TModelsConfig> => 
   return endpoint == null ? models : { [endpoint]: models[endpoint] ?? [] };
 };
 
+/** Older servers return just the endpoint map even when asked for picker metadata. */
+export async function getPickerModels(endpoint: string): Promise<t.TPickerModels> {
+  const result = await request.get<t.TPickerModels | t.TModelsConfig>(
+    endpoints.pickerModels(endpoint),
+  );
+  if (Array.isArray(result.ids) && result.firstSeen && !Array.isArray(result.firstSeen)) {
+    return { ids: result.ids, firstSeen: result.firstSeen };
+  }
+  return { ids: (result as t.TModelsConfig)[endpoint] ?? [], firstSeen: {} };
+}
+
 /* MCP Tools - Decoupled from regular tools */
 
 export const getMCPTools = (): Promise<q.MCPServersResponse> => {

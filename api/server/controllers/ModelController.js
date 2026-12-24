@@ -1,4 +1,4 @@
-const { getUserKey, getUserKeyValues } = require('~/models');
+const { getUserKey, getUserKeyValues, readModelDates } = require('~/models');
 const { createModelsService } = require('@librechat/api');
 const {
   config,
@@ -14,5 +14,6 @@ module.exports = createModelsService({
   loadConfigModels,
   loadAsyncEndpoints,
   defaultEndpointsConfig: config,
+  readModelDates,
   credentials: { getUserKey, getUserKeyValues },
 });

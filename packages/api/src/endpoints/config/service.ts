@@ -4,8 +4,8 @@ import {
   getEnabledEndpoints,
   resolveModelCatalogKey,
 } from 'librechat-data-provider';
+import type { AppConfig, createModelDateMethods } from '@librechat/data-schemas';
 import type { TModelsConfig } from 'librechat-data-provider';
-import type { AppConfig } from '@librechat/data-schemas';
 import type { Response } from 'express';
 import type { CatalogDiscoveryOptions } from '~/endpoints/models';
 import type { GetAppConfigOptions } from '~/app/service';
@@ -29,6 +29,7 @@ export type RequestModelsConfigResult =
   | { ok: false; status: 400 | 404; error: string };
 
 export interface ModelsServiceDeps {
+  readModelDates?: ReturnType<typeof createModelDateMethods>['readModelDates'];
   getAppConfig: (params: GetAppConfigOptions) => Promise<AppConfig>;
   loadDefaultModels: ModelLoader;
   loadConfigModels: ModelLoader;
@@ -201,6 +202,21 @@ export function createModelsService(deps: ModelsServiceDeps): {
       const result = await getRequestModelsConfig(req);
       if (!result.ok) {
         return res.status(result.status).send({ error: result.error });
+      }
+      const endpoint = req.query.endpoint;
+      if (
+        typeof endpoint === 'string' &&
+        req.query.view === 'picker' &&
+        req.config?.modelSpecs?.gardenPicker
+      ) {
+        const ids = result.modelsConfig[endpoint];
+        const firstSeen = await deps
+          .readModelDates?.(req.user?.tenantId, endpoint, ids)
+          .catch((error: unknown) => {
+            logger.warn('[models] Cannot read discovery dates', getSafeErrorMetadata(error));
+            return {};
+          });
+        return res.send({ ids, firstSeen: firstSeen ?? {} });
       }
       return res.send(result.modelsConfig);
     } catch (error) {

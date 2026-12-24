@@ -48,13 +48,47 @@ export default function VirtualizedModelList({
   precedingOptionCount,
   listboxSetSize,
 }: VirtualizedModelListProps) {
+  const indexSuffix = endpointIndex != null ? `-${endpointIndex}` : '';
+  const rowCount = modelIds.length;
+
+  return (
+    <WindowedRows
+      name={`${endpoint.value}${indexSuffix}`}
+      rowCount={rowCount}
+      precedingOptionCount={precedingOptionCount}
+      renderRow={(index) => {
+        const modelId = modelIds[index];
+        return (
+          <EndpointModelItem
+            modelId={modelId}
+            endpoint={endpoint}
+            isGlobal={globalByName.get(modelId) ?? false}
+            isFavorite={isFavorite(modelId)}
+            onToggleFavorite={onToggleFavorite}
+            posInSet={precedingOptionCount + index + 1}
+            setSize={listboxSetSize ?? precedingOptionCount + rowCount}
+          />
+        );
+      }}
+    />
+  );
+}
+
+export function WindowedRows({
+  name,
+  rowCount,
+  precedingOptionCount,
+  renderRow,
+}: {
+  name: string;
+  rowCount: number;
+  precedingOptionCount: number;
+  renderRow: (index: number) => React.ReactNode;
+}) {
   const listRef = useRef<List>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const combobox = Ariakit.useComboboxContext();
   const remScale = useRemScale();
-  const indexSuffix = endpointIndex != null ? `-${endpointIndex}` : '';
-  const rowCount = modelIds.length;
-
   const rowAt = useCallback(
     (index: number) =>
       containerRef.current?.querySelector<HTMLElement>(
@@ -129,39 +163,17 @@ export default function VirtualizedModelList({
 
   const rowRenderer = useCallback(
     ({ index, key, style }: ListRowProps) => {
-      const modelId = modelIds[index];
       return (
         <div key={key} style={style} data-row-index={index}>
-          <EndpointModelItem
-            modelId={modelId}
-            endpoint={endpoint}
-            isGlobal={globalByName.get(modelId) ?? false}
-            isFavorite={isFavorite(modelId)}
-            onToggleFavorite={onToggleFavorite}
-            posInSet={precedingOptionCount + index + 1}
-            setSize={listboxSetSize ?? precedingOptionCount + rowCount}
-          />
+          {renderRow(index)}
         </div>
       );
     },
-    [
-      globalByName,
-      endpoint,
-      isFavorite,
-      listboxSetSize,
-      modelIds,
-      onToggleFavorite,
-      precedingOptionCount,
-      rowCount,
-    ],
+    [renderRow],
   );
 
   return (
-    <div
-      ref={containerRef}
-      data-endpoint-models={`${endpoint.value}${indexSuffix}`}
-      className="w-full"
-    >
+    <div ref={containerRef} data-endpoint-models={name} className="w-full">
       <AutoSizer disableHeight>
         {({ width }) => (
           <List

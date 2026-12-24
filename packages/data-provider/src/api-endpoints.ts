@@ -412,6 +412,8 @@ export const reasoningCapabilities = (endpoint: string) =>
 export const models = (endpoint?: string) =>
   `${BASE_URL}/api/models${endpoint == null ? '' : `?endpoint=${encodeURIComponent(endpoint)}`}`;
 
+export const pickerModels = (endpoint: string) => `${models(endpoint)}&view=picker`;
+
 export const login = () => `${BASE_URL}/api/auth/login`;
 
 export const logout = () => `${BASE_URL}/api/auth/logout`;

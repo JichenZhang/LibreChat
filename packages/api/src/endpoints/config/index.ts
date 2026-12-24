@@ -6,7 +6,7 @@ export {
 } from './availability';
 export type { AvailableEndpointsDeps } from './availability';
 export { createEndpointsConfigService } from './endpoints';
-export { createLoadConfigModels, configuredModelList } from './models';
+export { createLoadConfigModels, configuredModelList, observeFixedModels } from './models';
 export * from './providers';
 export type { EndpointsConfigDeps } from './endpoints';
 export type { LoadConfigModelsDeps } from './models';

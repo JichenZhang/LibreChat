@@ -5,6 +5,7 @@ export type {
   PermissionPrincipalData,
 } from './methods/provisioning';
 export * from './app';
+export type { createModelDateMethods } from './methods/modelDates';
 export type { HelpChatMethods, HelpSourceMessage } from './methods/help';
 export * from './admin';
 export * from './common';

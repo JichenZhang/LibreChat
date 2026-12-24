@@ -5,6 +5,7 @@ const db = require('~/models');
 const loadConfigModels = createLoadConfigModels({
   getAppConfig,
   getUserKeyValues: db.getUserKeyValues,
+  observeModels: db.observeModels,
   fetchModels,
 });
 

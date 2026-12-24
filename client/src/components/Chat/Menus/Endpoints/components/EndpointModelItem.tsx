@@ -17,6 +17,9 @@ import { cn } from '~/utils';
 
 interface EndpointModelItemProps {
   modelId: string | null;
+  displayName?: string;
+  onPick?: () => void;
+  selected?: boolean;
   endpoint: Endpoint;
   /** Resolved by the parent from the same array it maps, so the row does not rescan it. */
   isGlobal?: boolean;
@@ -35,6 +38,9 @@ interface EndpointModelItemProps {
 function EndpointModelItemComponent({
   modelId,
   endpoint,
+  displayName,
+  onPick,
+  selected,
   isGlobal = false,
   isFavorite,
   onToggleFavorite,
@@ -49,12 +55,12 @@ function EndpointModelItemComponent({
     modelSpec: selectedSpec,
   } = selectedValues;
   const isSelected =
-    !selectedSpec && selectedEndpoint === endpoint.value && selectedModel === modelId;
+    selected ?? (!selectedSpec && selectedEndpoint === endpoint.value && selectedModel === modelId);
 
   const { ref: itemRef, isActive } = useActiveItem<HTMLDivElement>();
 
   const avatarUrl = endpoint?.modelIcons?.[modelId ?? ''] || null;
-  const modelName = getModelName(endpoint, modelId) ?? modelId;
+  const modelName = displayName ?? getModelName(endpoint, modelId) ?? modelId;
 
   const handleFavoriteClick = (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -124,7 +130,7 @@ function EndpointModelItemComponent({
       render={
         <MenuItem
           ref={itemRef}
-          onClick={() => handleSelectModel(endpoint, modelId ?? '')}
+          onClick={onPick ?? (() => handleSelectModel(endpoint, modelId ?? ''))}
           aria-selected={isSelected || undefined}
           aria-posinset={posInSet}
           aria-setsize={setSize}

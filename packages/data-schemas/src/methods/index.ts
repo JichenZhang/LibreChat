@@ -162,6 +162,7 @@ import { createCategoriesMethods, type CategoriesMethods } from './categories';
 import { createPresetMethods, type PresetMethods } from './preset';
 /* Tier 2 — Moderate (service deps injected) */
 import { createConversationTagMethods, type ConversationTagMethods } from './conversationTag';
+import { createModelDateMethods } from './modelDates';
 import { createHelpChatMethods, type HelpChatMethods } from './help';
 import { createConversationImportMethods, type ConversationImportMethods } from './import';
 import {
@@ -407,6 +408,7 @@ export type AllMethods = {
   CategoriesMethods &
   PresetMethods &
   ConversationTagMethods &
+  ReturnType<typeof createModelDateMethods> &
   HelpChatMethods &
   ConversationImportMethods &
   ReturnType<typeof createPlaygroundMethods> &
@@ -703,6 +705,7 @@ export function createMethods(
     /* Tier 2 */
     ...createConversationTagMethods(mongoose),
     ...createHelpChatMethods(mongoose),
+    ...createModelDateMethods(mongoose),
     ...createConversationImportMethods(mongoose),
     ...messageMethods,
     ...playground,

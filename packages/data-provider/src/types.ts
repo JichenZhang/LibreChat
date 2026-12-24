@@ -794,6 +794,10 @@ export type TEndpointsConfig =
   | undefined;
 
 export type TModelsConfig = Record<string, string[]>;
+export type TPickerModels = {
+  ids: string[];
+  firstSeen: Record<string, number>;
+};
 
 /** Server-resolved context window and pricing for one model. Rates are USD per 1M tokens. */
 export type TModelTokenomics = {

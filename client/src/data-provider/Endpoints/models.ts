@@ -1,7 +1,8 @@
 import { useRef, useMemo, useCallback } from 'react';
 import { useRecoilValue } from 'recoil';
-import { useQueries, replaceEqualDeep } from '@tanstack/react-query';
+import { loadPickerModels } from 'librechat-data-provider/react-query';
 import { QueryKeys, dataService, EModelEndpoint } from 'librechat-data-provider';
+import { useQueryClient, useQueries, replaceEqualDeep } from '@tanstack/react-query';
 import type { UseQueryOptions, UseQueryResult } from '@tanstack/react-query';
 import type { TModelsConfig } from 'librechat-data-provider';
 import { useGetEndpointsQuery, useGetStartupConfig } from './queries';
@@ -25,6 +26,7 @@ export type ModelCatalogOptions = {
 
 /** Independent endpoint observers share the selected-target query's scoped cache entries. */
 export function useModelCatalog(config?: ModelCatalogConfig, options?: ModelCatalogOptions) {
+  const client = useQueryClient();
   const ready = useCatalogReady('models');
   const queriesEnabled = useRecoilValue<boolean>(store.queriesEnabled);
   const { data: endpointsConfig } = useGetEndpointsQuery();
@@ -49,7 +51,10 @@ export function useModelCatalog(config?: ModelCatalogConfig, options?: ModelCata
       retry: retryTransientQuery,
       ...config,
       queryKey: [QueryKeys.models, endpoint],
-      queryFn: () => dataService.getModels(endpoint),
+      queryFn: ({ signal }) =>
+        startupConfig?.modelSpecs?.gardenPicker
+          ? loadPickerModels(client, endpoint, signal)
+          : dataService.getModels(endpoint),
       enabled: queriesEnabled && (config?.enabled ?? true) && (ready || options?.eager === true),
       initialData: undefined,
       placeholderData: undefined,

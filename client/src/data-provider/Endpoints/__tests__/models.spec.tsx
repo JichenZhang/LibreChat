@@ -14,6 +14,7 @@ import store from '~/store';
 jest.mock('../../../../../packages/data-provider/src/data-service', () => ({
   ...jest.requireActual('../../../../../packages/data-provider/src/data-service'),
   getModels: jest.fn(),
+  getPickerModels: jest.fn(),
 }));
 
 jest.mock('librechat-data-provider', () => {
@@ -22,6 +23,8 @@ jest.mock('librechat-data-provider', () => {
     ...actual,
     dataService: {
       ...actual.dataService,
+      getPickerModels: jest.requireMock('../../../../../packages/data-provider/src/data-service')
+        .getPickerModels,
       getModels: jest.requireMock('../../../../../packages/data-provider/src/data-service')
         .getModels,
     },
@@ -102,6 +105,35 @@ describe('useModelCatalog', () => {
 
   afterEach(() => {
     act(() => resetCatalogWarmup());
+  });
+
+  it('shares picker discovery with default selection without sorting the catalog or making a second request', async () => {
+    const getPickerModels = jest.mocked(dataService.getPickerModels);
+    getPickerModels.mockResolvedValue({
+      ids: ['original', 'recent'],
+      firstSeen: { original: 1, recent: 2 },
+    });
+    const { client, wrapper } = setup({
+      ...startupConfig,
+      modelSpecs: {
+        gardenPicker: true,
+        enforce: false,
+        prioritize: true,
+        addedEndpoints: ['openAI'],
+        list: [],
+      },
+    });
+    activateCatalog('models');
+    const { result } = renderHook(() => useModelCatalog(), { wrapper });
+    await waitFor(() => expect(result.current.data.openAI).toEqual(['original', 'recent']));
+    const selected = renderHook(() => useGetEndpointModelsQuery('openAI'), { wrapper });
+    expect(selected.result.current.data).toEqual({ openAI: ['original', 'recent'] });
+    expect(client.getQueryData([QueryKeys.modelFirstSeen, 'openAI'])).toEqual({
+      original: 1,
+      recent: 2,
+    });
+    expect(getPickerModels).toHaveBeenCalledTimes(1);
+    expect(getModels).not.toHaveBeenCalled();
   });
 
   it('waits for idle and never starts the aggregate models query', async () => {

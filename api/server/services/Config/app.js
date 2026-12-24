@@ -1,6 +1,6 @@
 const mongoose = require('mongoose');
 const { CacheKeys } = require('librechat-data-provider');
-const { AppService } = require('@librechat/data-schemas');
+const { AppService, logger } = require('@librechat/data-schemas');
 const {
   isEnabled,
   expandCustomEndpoint,
@@ -8,6 +8,7 @@ const {
   applySlackWorkspaceEnvironment,
   applyLogoEnvironment,
   applyLoadedConfig,
+  observeFixedModels,
   clearMcpConfigCache,
   createCodeEnvironmentRegistry,
   createConfigCacheInvalidation,
@@ -61,7 +62,14 @@ const loadBaseConfig = async (mode) => {
 const appConfigService = createAppConfigService({
   updateUsageCoverage: db.updateUsageCoverage,
   loadBaseConfig,
-  onBaseConfigPublished: applyLoadedConfig,
+  onBaseConfigPublished(config) {
+    applyLoadedConfig(config);
+    if (config.modelSpecs?.gardenPicker) {
+      void observeFixedModels(config, db.observeModels).catch(() => {
+        logger.warn('[models] Cannot record configured models');
+      });
+    }
+  },
   setCachedTools,
   getCache: getLogStores,
   cacheKeys: CacheKeys,

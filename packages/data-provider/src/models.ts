@@ -436,6 +436,8 @@ export function resolveSpecSkillsEnabled(
 }
 
 export const specsConfigSchema = z.object({
+  /** Offer Garden's single-level chat menu without changing the agent form. */
+  gardenPicker: z.boolean().optional(),
   enforce: z.boolean().default(false),
   prioritize: z.boolean().default(true),
   list: z.array(tModelSpecSchema).default([]),

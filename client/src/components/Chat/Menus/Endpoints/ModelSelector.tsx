@@ -18,6 +18,7 @@ import { useGetEndpointsQuery, useGetStartupConfig } from '~/data-provider';
 import { getSelectedIcon, getDisplayValue } from './utils';
 import { activateCatalog } from '~/hooks/useCatalogWarmup';
 import { useLocale } from '~/Providers/LocaleContext';
+import GardenModels from './components/GardenModels';
 import { CustomMenu as Menu } from './CustomMenu';
 import { isModelSelectorShown } from './shown';
 import DialogManager from './DialogManager';
@@ -47,9 +48,11 @@ export interface ModelSelectorField {
 export function ModelSelectorContent({
   field,
   resolving = false,
+  gardenPicker = false,
 }: {
   field?: ModelSelectorField;
   resolving?: boolean;
+  gardenPicker?: boolean;
 } = {}) {
   const localize = useLocalize();
   const lang = useLocale();
@@ -198,21 +201,23 @@ export function ModelSelectorContent({
         comboboxLabel={localize('com_endpoint_search_models')}
         trigger={trigger}
       >
-        {searchResults ? (
-          renderSearchResults(searchResults, localize, searchValue)
-        ) : (
-          <>
-            {/* Render ungrouped modelSpecs (no group field) */}
-            {renderModelSpecs(
-              modelSpecs?.filter((spec) => !spec.group) || [],
-              selectedValues.modelSpec || '',
-            )}
-            {/* Render endpoints (will include grouped specs matching endpoint names) */}
-            {renderEndpoints(mappedEndpoints ?? [])}
-            {/* Render custom groups (specs with group field not matching any endpoint) */}
-            {renderCustomGroups(modelSpecs || [], mappedEndpoints ?? [])}
-          </>
-        )}
+        {gardenPicker && !field && <GardenModels />}
+        {(!gardenPicker || field) &&
+          (searchResults ? (
+            renderSearchResults(searchResults, localize, searchValue)
+          ) : (
+            <>
+              {/* Render ungrouped modelSpecs (no group field) */}
+              {renderModelSpecs(
+                modelSpecs?.filter((spec) => !spec.group) || [],
+                selectedValues.modelSpec || '',
+              )}
+              {/* Render endpoints (will include grouped specs matching endpoint names) */}
+              {renderEndpoints(mappedEndpoints ?? [])}
+              {/* Render custom groups (specs with group field not matching any endpoint) */}
+              {renderCustomGroups(modelSpecs || [], mappedEndpoints ?? [])}
+            </>
+          ))}
       </Menu>
       <DialogManager
         keyDialogOpen={keyDialogOpen}
@@ -276,7 +281,12 @@ function ChatModelSelectorContent({ startupConfig }: ModelSelectorProps) {
     routeConversationPending: isConcreteRoute && convoFetching,
   });
 
-  return <ModelSelectorContent resolving={resolving} />;
+  return (
+    <ModelSelectorContent
+      resolving={resolving}
+      gardenPicker={startupConfig?.modelSpecs?.gardenPicker}
+    />
+  );
 }
 
 export default function ModelSelector({ startupConfig }: ModelSelectorProps) {

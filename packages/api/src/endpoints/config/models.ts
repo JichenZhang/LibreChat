@@ -6,8 +6,8 @@ import {
   extractEnvVariable,
   normalizeEndpointName,
 } from 'librechat-data-provider';
+import type { AppConfig, createModelDateMethods } from '@librechat/data-schemas';
 import type { TModelsConfig, TEndpoint } from 'librechat-data-provider';
-import type { AppConfig } from '@librechat/data-schemas';
 import type { CatalogDiscoveryOptions, FetchModelsParams } from '~/endpoints/models';
 import type { GetUserKeyValuesFunction, UserKeyValues } from '~/types';
 import type { ServedCustomEndpoint } from '~/endpoints/custom/config';
@@ -89,9 +89,43 @@ interface ResolvedEndpoint {
 }
 
 export interface LoadConfigModelsDeps {
+  observeModels?: ReturnType<typeof createModelDateMethods>['observeModels'];
   getAppConfig: (params: GetAppConfigOptions) => Promise<AppConfig>;
   getUserKeyValues: GetUserKeyValuesFunction;
   fetchModels?: (params: FetchModelsParams) => Promise<string[]>;
+}
+
+/** Published configuration is the discovery event for sources that do not fetch. */
+export async function observeFixedModels(
+  config: AppConfig,
+  observe: LoadConfigModelsDeps['observeModels'],
+  googleModels: string | undefined = process.env.GOOGLE_MODELS,
+): Promise<void> {
+  if (!config.modelSpecs?.gardenPicker || !observe) return;
+  const at = Date.now();
+  const writes: Promise<void>[] = [];
+  const google =
+    configuredModelList(config, EModelEndpoint.google) ??
+    googleModels
+      ?.split(',')
+      .map((id) => id.trim())
+      .filter(Boolean);
+  if (google?.length) writes.push(observe(undefined, EModelEndpoint.google, google, at));
+  for (const endpoint of config.endpoints?.custom ?? []) {
+    if (
+      !isServedCustomEndpoint(endpoint) ||
+      endpoint.models?.fetch ||
+      isUserProvided(endpoint.apiKey) ||
+      isUserProvided(endpoint.baseURL)
+    )
+      continue;
+    const ids = endpoint.models?.default?.map((model) =>
+      typeof model === 'string' ? model : model.name,
+    );
+    if (ids?.length)
+      writes.push(observe(endpoint.tenantId, normalizeEndpointName(endpoint.name), ids, at));
+  }
+  await Promise.all(writes);
 }
 
 export function createLoadConfigModels(deps: LoadConfigModelsDeps) {
@@ -145,6 +179,7 @@ export function createLoadConfigModels(deps: LoadConfigModelsDeps) {
     if (requestedEndpoint == null) customEndpoints = definitions.filter(isServedCustomEndpoint);
     else customEndpoints = selected ? [selected] : [];
 
+    const observations = new Map<string, number>();
     const fetchPromisesMap: Record<string, Promise<string[]>> = {};
     const uniqueKeyToEndpointsMap: Record<string, string[]> = {};
     /** tokenKey the deduped fetch cached its token config under, so siblings
@@ -258,6 +293,12 @@ export function createLoadConfigModels(deps: LoadConfigModelsDeps) {
             headers: endpointHeaders,
             direct: endpoint.directEndpoint,
             userIdQuery: models.userIdQuery,
+            ...(appConfig.modelSpecs?.gardenPicker &&
+              deps.observeModels &&
+              !models.userIdQuery &&
+              !Object.keys(endpointHeaders ?? {}).length && {
+                onDiscovered: (at: number) => observations.set(uniqueKey, at),
+              }),
             tokenKey,
             timeout: models.fetchTimeoutMs,
             ...options,
@@ -329,6 +370,7 @@ export function createLoadConfigModels(deps: LoadConfigModelsDeps) {
 
     const settledResults = await Promise.allSettled(Object.values(fetchPromisesMap));
     const uniqueKeys = Object.keys(fetchPromisesMap);
+    const writes: Promise<void>[] = [];
 
     for (let i = 0; i < settledResults.length; i++) {
       const currentKey = uniqueKeys[i];
@@ -385,6 +427,21 @@ export function createLoadConfigModels(deps: LoadConfigModelsDeps) {
         modelsConfig[name] = modelData;
       }
 
+      const observedAt = observations.get(currentKey);
+      if (observedAt != null && deps.observeModels && modelData.length > 0) {
+        for (const name of associatedNames) {
+          if (endpointsMap[name].models?.userIdQuery) continue;
+          const ids = modelsConfig[name];
+          if (ids.length) {
+            writes.push(
+              deps.observeModels(tenantId, name, ids, observedAt).catch((error: unknown) => {
+                logger.warn('[models] Cannot record discovery', getSafeErrorMetadata(error));
+              }),
+            );
+          }
+        }
+      }
+
       /** A shared fetch caches token config under one endpoint's tokenKey;
        *  copy it to the siblings so /token-config resolves each by its own
        *  name (the query is staleTime:Infinity and won't recover otherwise) */
@@ -415,6 +472,7 @@ export function createLoadConfigModels(deps: LoadConfigModelsDeps) {
       }
     }
 
+    await Promise.all(writes);
     return modelsConfig;
   };
 }

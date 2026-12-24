@@ -67,6 +67,8 @@ export interface CatalogDiscoveryOptions {
 }
 
 export interface FetchModelsParams extends CatalogDiscoveryOptions {
+  /** Only a valid provider response counts, never defaults or a cache hit. */
+  onDiscovered?: (at: number) => void;
   /** User ID for API requests */
   user?: string;
   /** API key for authentication */
@@ -249,6 +251,7 @@ export async function fetchModels({
   tokenKey,
   headers,
   userObject,
+  onDiscovered,
   skipCache = false,
   strictDiscovery = false,
   timeout,
@@ -333,6 +336,8 @@ export async function fetchModels({
       });
     }
     if (ollamaModels !== null && (!strictDiscovery || isModelList(ollamaModels))) {
+      if (onDiscovered && ollamaModels.length && isModelList(ollamaModels))
+        onDiscovered(Date.now());
       await cacheModelList(modelsCache, cacheKey, ollamaModels);
       return ollamaModels;
     }
@@ -398,6 +403,7 @@ export async function fetchModels({
       axios.get(url.toString(), options),
     );
 
+    const observedAt = Date.now();
     const input = res.data;
 
     const validationResult = inputSchema.safeParse(input);
@@ -414,6 +420,7 @@ export async function fetchModels({
       }
     }
     models = input.data.map((item: { id: string }) => item.id);
+    if (onDiscovered && models.length && isModelList(models)) onDiscovered(observedAt);
     if (strictDiscovery && !isModelList(models)) {
       throw new Error('Invalid model discovery response');
     }

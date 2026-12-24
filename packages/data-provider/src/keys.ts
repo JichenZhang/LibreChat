@@ -38,6 +38,7 @@ export enum QueryKeys {
   passkeys = 'passkeys',
   name = 'name', // user key name
   models = 'models',
+  modelFirstSeen = 'modelFirstSeen',
   balance = 'balance',
   endpoints = 'endpoints',
   tokenConfig = 'tokenConfig',

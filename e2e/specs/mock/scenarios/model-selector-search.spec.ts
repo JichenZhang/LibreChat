@@ -117,3 +117,165 @@ test.describe('model selector search', () => {
     expect(pinBox!.x + pinBox!.width).toBeLessThanOrEqual(390);
   });
 });
+
+const endpoint = 'Codex Mirror';
+const sol = 'gpt-6.2-sol';
+const astra = 'gpt-6.3-astra';
+const terra = 'gpt-6.4-terra';
+const deepseek = 'DeepSeek Official';
+
+/** Exercise the installed client with synthetic directory responses only. */
+async function gardenDirectory(page: Page, access = false) {
+  const state = { access, updated: false, requestCount: 0 };
+  await page.route(
+    (url) => url.pathname === '/api/config',
+    async (route) => {
+      const response = await route.fetch();
+      const json = await response.json();
+      json.modelSpecs = {
+        gardenPicker: true,
+        addedEndpoints: [endpoint, deepseek],
+        prioritize: true,
+        enforce: false,
+        list: [
+          {
+            name: 'garden-codex-sol',
+            label: 'GPT-6.2 Sol',
+            softDefault: true,
+            preset: { endpoint, model: sol },
+          },
+        ],
+      };
+      await route.fulfill({ response, json });
+    },
+  );
+  await page.route('**/api/endpoints', async (route) => {
+    const response = await route.fetch();
+    const config = await response.json();
+    await route.fulfill({
+      response,
+      json: Object.fromEntries(
+        [endpoint, ...(state.access ? [deepseek] : [])].map((name) => [
+          name,
+          { ...config['Mock Provider C'], name, type: 'custom' },
+        ]),
+      ),
+    });
+  });
+  await page.route(
+    (url) => url.pathname === '/api/models' && url.searchParams.get('endpoint') === endpoint,
+    async (route) => {
+      expect(new URL(route.request().url()).searchParams.get('view')).toBe('picker');
+      state.requestCount++;
+      const ids = [sol, 'codex-auto-review', astra];
+      if (state.updated) ids.push(terra);
+      const firstSeen = { [sol]: 1, [astra]: 2, [terra]: 3 };
+      await route.fulfill({ json: { ids, firstSeen } });
+    },
+  );
+  return state;
+}
+
+for (const width of [390, 1280]) {
+  test('Garden selects a newly discovered chat model at ' + width + 'px', async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    const state = await gardenDirectory(page);
+    await page.goto(NEW_CHAT_PATH);
+    const trigger = modelTrigger(page);
+    await expect(trigger).toContainText('GPT-6.2 Sol');
+    await trigger.click();
+    const options = page.getByRole('listbox').getByRole('option');
+    await expect(options).toHaveCount(2);
+    await expect(options.first()).toContainText(astra);
+    await expect(options.first()).toBeInViewport();
+    await expect(options.last()).toContainText('GPT-6.2 Sol');
+    await expect(page.getByRole('listbox')).toHaveCount(1);
+    await options.first().hover();
+    const pin = options.first().getByRole('button');
+    const box = await pin.boundingBox();
+    expect(box).not.toBeNull();
+    expect(box!.x + box!.width).toBeLessThanOrEqual(width);
+    await options.first().click();
+    expect(state.requestCount).toBe(1);
+    await expect(trigger).toContainText(astra);
+    state.updated = true;
+    await page.reload();
+    await expect(trigger).toContainText(astra);
+    await trigger.click();
+    await expect(options).toHaveCount(3);
+    await expect(options.first()).toContainText(terra);
+    await expect(options.last()).toContainText('GPT-6.2 Sol');
+    const search = page.locator('#model-search');
+    await search.fill('review');
+    await expect(options).toHaveCount(0);
+    await search.clear();
+    await expect(options).toHaveCount(3);
+    await search.fill('6.3 Astra');
+    await expect(options).toHaveCount(1);
+    await search.press('ArrowDown');
+    await search.press('Enter');
+    await expect(trigger).toContainText(astra);
+    expect(state.requestCount).toBe(2);
+
+    // Check the outgoing choice at the HTTP boundary without contacting any provider.
+    const chat = (url: URL) => url.pathname.startsWith('/api/agents/chat');
+    await page.route(chat, (route) => route.fulfill({ status: 503, json: { error: 'fixture' } }));
+    const input = page.getByRole('textbox', { name: 'Message input' });
+    await input.fill('Picker wire check');
+    const sent = page.waitForRequest(
+      (request) => request.method() === 'POST' && chat(new URL(request.url())),
+    );
+    await page.getByTestId('send-button').click();
+    expect((await sent).postDataJSON()).toMatchObject({ endpoint, model: astra });
+  });
+}
+
+test('Garden recovers a failed catalog without changing the model or restoring revoked access', async ({
+  page,
+}) => {
+  const state = await gardenDirectory(page, true);
+  let disconnected = true;
+  let count = 0;
+  let release!: () => void;
+  const delayed = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const id = 'deepseek-v4-pro';
+  await page.route(
+    (url) => url.pathname === '/api/models' && url.searchParams.get('endpoint') === deepseek,
+    async (route) => {
+      count++;
+      if (disconnected) return route.abort('internetdisconnected');
+      await delayed;
+      await route.fulfill({ json: { ids: [id], firstSeen: { [id]: 42 } } });
+    },
+  );
+  await page.goto(NEW_CHAT_PATH);
+  const trigger = modelTrigger(page);
+  await trigger.click();
+  const options = page.getByRole('listbox').getByRole('option');
+  const retry = options.filter({ hasText: /DeepSeek Official.*Retry/i });
+  await expect(retry).toBeVisible({ timeout: 15000 });
+  await expect(options.filter({ hasText: astra })).toBeVisible();
+  const failedAttempts = count;
+  disconnected = false;
+  await retry.click();
+  await expect.poll(() => count).toBeGreaterThan(failedAttempts);
+  await expect(page.locator('#model-search')).toBeHidden();
+  await trigger.click();
+  await options.filter({ hasText: astra }).click();
+  await expect(trigger).toContainText(astra);
+  release();
+  await trigger.click();
+  await expect(options.filter({ hasText: id })).toBeVisible();
+  await expect(trigger).toContainText(astra);
+  const before = count;
+  state.access = false;
+  await page.reload();
+  await expect(trigger).toContainText(astra);
+  await trigger.click();
+  await expect(options).toHaveCount(2);
+  await page.locator('#model-search').fill('deepseek');
+  await expect(options).toHaveCount(0);
+  expect(count).toBe(before);
+});

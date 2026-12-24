@@ -25,6 +25,7 @@ function response() {
 function setup(config: AppConfig = { endpoints: {} } as AppConfig) {
   const deps = {
     getAppConfig: jest.fn().mockResolvedValue(config),
+    readModelDates: jest.fn().mockResolvedValue({ discovered: 10 }),
     loadDefaultModels: jest.fn(async (): Promise<TModelsConfig> => ({ openAI: ['default'] })),
     loadConfigModels: jest.fn(async (): Promise<TModelsConfig> => ({})),
     defaultEndpointsConfig: { openAI: { userProvide: false } },
@@ -55,6 +56,30 @@ describe('model discovery service', () => {
     } else {
       process.env.ENDPOINTS = originalEndpoints;
     }
+  });
+
+  it('attaches dates only for a visible, scoped picker request and tolerates missing history', async () => {
+    const { deps, modelController } = setup();
+    const { res, http } = response();
+    const req = request('openAI');
+    req.query.view = 'picker';
+    await modelController(req, http);
+    expect(res.send).toHaveBeenLastCalledWith({ openAI: ['discovered'] });
+    expect(deps.readModelDates).not.toHaveBeenCalled();
+    req.config!.modelSpecs = { gardenPicker: true };
+    await modelController(req, http);
+    expect(deps.readModelDates).toHaveBeenCalledWith('tenant-1', 'openAI', ['discovered']);
+    expect(res.send).toHaveBeenLastCalledWith({
+      ids: ['discovered'],
+      firstSeen: { discovered: 10 },
+    });
+    deps.readModelDates.mockRejectedValueOnce(new Error('offline'));
+    await modelController(req, http);
+    expect(res.send).toHaveBeenLastCalledWith({ ids: ['discovered'], firstSeen: {} });
+    req.query.endpoint = 'revoked';
+    await modelController(req, http);
+    expect(res.status).toHaveBeenCalledWith(404);
+    expect(deps.readModelDates).toHaveBeenCalledTimes(2);
   });
 
   it('keeps aggregate loaders concurrent and configured models authoritative', async () => {

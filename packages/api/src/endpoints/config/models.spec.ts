@@ -19,7 +19,7 @@ jest.mock('~/utils', () => {
 });
 
 import { SCOPED_TOKEN_CONFIG_KEY_PREFIX } from '../keys';
-import { createLoadConfigModels, configuredModelList } from './models';
+import { createLoadConfigModels, configuredModelList, observeFixedModels } from './models';
 import { createEnvReferencePolicy } from '~/app/allowlist';
 import { mergeOverrideLayers } from '~/app/overrides';
 import { tokenConfigCache } from '~/cache';
@@ -743,6 +743,75 @@ describe('createLoadConfigModels – scoped discovery', () => {
 
   beforeEach(() => {
     mockValidateEndpointURL.mockReset().mockResolvedValue(undefined);
+  });
+
+  it('attributes one observation to each served list and excludes personal discovery', async () => {
+    const observeModels = jest.fn().mockResolvedValue(undefined);
+    const req = request([
+      endpoint('Primary'),
+      endpoint('Filtered', { models: { fetch: true, filter: true, default: ['second'] } }),
+      endpoint('Private', { apiKey: AuthType.USER_PROVIDED }),
+      endpoint('Personal', {
+        models: { fetch: true, userIdQuery: true, default: [] },
+        baseURL: 'https://other.example/v1',
+      }),
+      endpoint('Header', { headers: { 'X-User': '{{LIBRECHAT_USER_ID}}' } }),
+    ]);
+    req.config!.modelSpecs = { gardenPicker: true };
+    const load = createLoadConfigModels({
+      getAppConfig: jest.fn(),
+      observeModels,
+      getUserKeyValues: jest.fn().mockResolvedValue({ apiKey: 'personal' }),
+      fetchModels: async ({ onDiscovered }) => {
+        onDiscovered?.(71);
+        return ['first', 'second'];
+      },
+    });
+    const result = await load(req);
+    expect(observeModels).toHaveBeenCalledTimes(2);
+    expect(observeModels).toHaveBeenCalledWith('tenant-a', 'Primary', ['first', 'second'], 71);
+    expect(observeModels).toHaveBeenCalledWith('tenant-a', 'Filtered', ['second'], 71);
+    expect(result.Private).toEqual(['first', 'second']);
+  });
+
+  it('keeps upstream cache, fallback and fresh lists when history is unavailable', async () => {
+    const observeModels = jest.fn().mockRejectedValue(new Error('offline'));
+    const req = request([endpoint('Primary')]);
+    req.config!.modelSpecs = { gardenPicker: true };
+    const fetchModels = jest
+      .fn()
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce(['cached'])
+      .mockImplementationOnce(async ({ onDiscovered }) => {
+        onDiscovered(1);
+        return ['new'];
+      });
+    const load = createLoadConfigModels({
+      getAppConfig: jest.fn(),
+      getUserKeyValues: jest.fn(),
+      observeModels,
+      fetchModels,
+    });
+    expect(await load(req)).toEqual({ Primary: ['fallback'] });
+    expect(await load(req)).toEqual({ Primary: ['cached'] });
+    expect(observeModels).not.toHaveBeenCalled();
+    expect(await load(req)).toEqual({ Primary: ['new'] });
+    expect(observeModels).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses the same publication time for configured sources only', async () => {
+    const config = request([
+      endpoint('Static', { models: { default: ['fixed'], fetch: false } }),
+      endpoint('Remote'),
+    ]).config!;
+    const record = jest.fn().mockResolvedValue(undefined);
+    await observeFixedModels(config, record, 'gemini-4-neon');
+    expect(record).not.toHaveBeenCalled();
+    config.modelSpecs = { gardenPicker: true };
+    await observeFixedModels(config, record, 'gemini-4-neon');
+    expect(record).toHaveBeenCalledTimes(2);
+    expect(record).toHaveBeenCalledWith(undefined, 'google', ['gemini-4-neon'], expect.any(Number));
+    expect(record).toHaveBeenCalledWith(undefined, 'Static', ['fixed'], record.mock.calls[0][3]);
   });
 
   it('does no discovery or credential I/O for unrelated endpoints', async () => {

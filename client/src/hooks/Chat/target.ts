@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useCallback, useRef } from 'react';
 import { getDefaultStore } from 'jotai';
 import { useQueryClient } from '@tanstack/react-query';
-import { useGetEndpointModelsQuery } from 'librechat-data-provider/react-query';
+import { useGetEndpointModelsQuery, loadPickerModels } from 'librechat-data-provider/react-query';
 import {
   dataService,
   QueryKeys,
@@ -56,6 +56,9 @@ export default function useTarget(
   const agents = useListAgentsQuery(viewAgents, { enabled: needsAgent });
   const models = useGetEndpointModelsQuery(endpoint, {
     enabled: needsModel && !needsAgent && !!endpoints.data?.[endpoint],
+    ...(config?.modelSpecs?.gardenPicker && {
+      queryFn: ({ signal }) => loadPickerModels(queryClient, endpoint, signal),
+    }),
   });
   const identity = targetIdentity(conversation);
   const currentIdentity = useRef(identity);

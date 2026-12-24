@@ -32,6 +32,7 @@ import { createAgentTriggerDeliveryModel } from './triggerDelivery';
 import { createAgentEventSubscriptionModel } from './subscription';
 import { createToolApprovalGrantModel } from './toolApprovalGrant';
 import { createSkillUploadIntentModel } from './skillUploadIntent';
+import { createModelObservationModel } from './modelObservation';
 import { createAgentEventConnectionModel } from './connection';
 import { createSubagentContentModel } from './subagentContent';
 import { createChannelIdentityModel } from './channelIdentity';
@@ -114,6 +115,7 @@ export function createModels(mongoose: typeof import('mongoose')): {
   ChannelReply: ReturnType<typeof createChannelReplyModel>;
   ChannelFeedbackEvent: ReturnType<typeof createChannelFeedbackEventModel>;
   ChannelFeedback: ReturnType<typeof createChannelFeedbackModel>;
+  ModelObservation: ReturnType<typeof createModelObservationModel>;
   AgentCategory: ReturnType<typeof createAgentCategoryModel>;
   MCPName: ReturnType<typeof createMCPNameModel>;
   MCPAudiencePage: ReturnType<typeof createMCPAudienceModel>;
@@ -200,6 +202,7 @@ export function createModels(mongoose: typeof import('mongoose')): {
     ChannelReply: createChannelReplyModel(mongoose),
     ChannelFeedbackEvent: createChannelFeedbackEventModel(mongoose),
     ChannelFeedback: createChannelFeedbackModel(mongoose),
+    ModelObservation: createModelObservationModel(mongoose),
     AgentCategory: createAgentCategoryModel(mongoose),
     MCPName: createMCPNameModel(mongoose),
     MCPAudiencePage: createMCPAudienceModel(mongoose),

@@ -23,7 +23,7 @@ const ids = (rows: { id: string }[]) => rows.map((row) => row.id);
 
 it('picks the newest per product line, keeps quotas in order and never sorts the source', () => {
   const models = [
-    endpoint('Grok Mirror', 'grok-4.7'),
+    endpoint('Grok Mirror', 'grok-4.6', 'grok-4.7'),
     endpoint('Claude Mirror', 'claude-opus-5-5', 'claude-sonnet-5-5'),
     endpoint(mirror, sol, earlier, astra, terra),
     endpoint('google', 'gemini-4-neon'),
@@ -45,26 +45,28 @@ it('picks the newest per product line, keeps quotas in order and never sorts the
     terra,
     astra,
     'gemini-4-neon',
+    'grok-4.7',
     'deepseek-v4-pro',
     'claude-sonnet-5-5',
     'claude-opus-5-5',
   ]);
   expect(ids(b.front)).toEqual(ids(a.front));
-  expect(ids(a.other)).toEqual([sol, earlier, 'deepseek-v4-flash', 'grok-4.7']);
+  expect(ids(a.other)).toEqual([sol, earlier, 'grok-4.6', 'deepseek-v4-flash']);
   expect(b.other[0].id).toBe(earlier);
   expect(JSON.stringify(models)).toBe(before);
 });
 
-it('breaks first-batch ties by preset order and then exact ID, including before and after verification', () => {
-  const dates = { [mirror]: { [astra]: 1, [sol]: 1, [earlier]: 1, [terra]: 1 } };
+it('ranks the first Codex batch by numeric GPT version before preset order', () => {
+  const oldTerra = 'gpt-6.1-terra';
+  const dates = { [mirror]: { [astra]: 1, [sol]: 1, [earlier]: 1, [oldTerra]: 1 } };
   for (const order of [
-    [astra, sol, earlier, terra],
-    [terra, earlier, sol, astra],
+    [astra, sol, earlier, oldTerra],
+    [oldTerra, earlier, sol, astra],
   ]) {
     const models = [endpoint(mirror, ...order)];
     const original = rankModels(models, specs, dates, []);
-    expect(ids(original.front)).toEqual([sol, earlier]);
-    expect(ids(searchModels(original.other, 'GPT 6.3 Astra'))).toEqual([astra]);
+    expect(ids(original.front)).toEqual([astra, sol]);
+    expect(ids(searchModels(original.other, 'GPT 6.2 Astra'))).toEqual([earlier]);
     const verified = rankModels(models, [spec('New', astra), ...specs], dates, [
       { model: astra, endpoint: mirror },
     ]);
@@ -74,8 +76,19 @@ it('breaks first-batch ties by preset order and then exact ID, including before 
       firstSeen: 1,
       spec: { name: 'New' },
     });
-    expect(ids(rankModels(models, [], dates, []).front)).toEqual([earlier, sol]);
+    expect(ids(rankModels(models, [], dates, []).front)).toEqual([astra, sol]);
   }
+});
+
+it('compares version components numerically, preserving equal-version presets and newer batches', () => {
+  const next = 'gpt-6.10-astra';
+  const models = [endpoint(mirror, sol, earlier, astra, next, terra)];
+  const dates = { [mirror]: { [sol]: 1, [earlier]: 1, [astra]: 1, [next]: 1, [terra]: 1 } };
+  expect(ids(rankModels(models, specs, dates, []).front)).toEqual([next, terra]);
+  dates[mirror][sol] = 2;
+  expect(ids(rankModels(models, specs, dates, []).front)).toEqual([sol, next]);
+  const tied = { [mirror]: { [sol]: 1, [earlier]: 1 } };
+  expect(ids(rankModels(models, specs, tied, []).front)).toEqual([sol, earlier]);
 });
 
 it('retains the chat list without dates and excludes tools, hidden presets, unknown IDs and revoked sources', () => {

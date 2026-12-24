@@ -5,13 +5,13 @@ import type { Endpoint } from '~/common';
 const brands = [
   { endpoint: 'Codex Mirror', limit: 2, chat: /^gpt-\d+(?:\.\d+)?(?:-([a-z][a-z0-9]*))?$/i },
   { endpoint: 'google', limit: 2, chat: /^gemini-\d+(?:\.\d+)?-([a-z]+)(?:-lite)?(?:-preview)?$/i },
+  { endpoint: 'Grok Mirror', limit: 1, chat: /^(grok)-\d+(?:\.\d+)?(?:-[a-z]+)?$/i },
   {
     endpoint: 'DeepSeek Official',
     limit: 1,
     chat: /^deepseek-(?:v\d+(?:\.\d+)?-)?(pro|flash|chat|reasoner)$/i,
   },
   { endpoint: 'Claude Mirror', limit: 2, chat: /^claude-([a-z]+)-\d+(?:-\d+)*$/i },
-  { endpoint: 'Grok Mirror', limit: 0, chat: /^grok-\d+(?:\.\d+)?(?:-([a-z]+))?$/i },
 ];
 const excluded =
   /(?:^|[-_/.])(review|image|audio|embedding|embeddings|moderation|realtime|tts|transcribe|vision|video|tools?|search|live|computer|rerank|safety|internal)(?:$|[-_/.])/i;
@@ -26,6 +26,7 @@ export type PickerRow = {
   favorite: boolean;
   brand: number;
   line?: string;
+  version: string;
   firstSeen?: number;
 };
 
@@ -36,8 +37,12 @@ function compare(a: string, b: string) {
 
 const byId = (a: PickerRow, b: PickerRow) =>
   compare(a.endpoint.value, b.endpoint.value) || compare(a.id, b.id);
+const versions = new Intl.Collator('en', { numeric: true });
 const byNewest = (a: PickerRow, b: PickerRow) =>
-  (b.firstSeen ?? 0) - (a.firstSeen ?? 0) || a.specIndex - b.specIndex || byId(a, b);
+  (b.firstSeen ?? 0) - (a.firstSeen ?? 0) ||
+  versions.compare(b.version, a.version) ||
+  a.specIndex - b.specIndex ||
+  byId(a, b);
 
 export function matchesFavorite(row: PickerRow, favorite: TUserFavorite) {
   return (
@@ -79,6 +84,8 @@ export function rankModels(
       label: label || endpoint.modelLabels?.[id] || id,
       brand: index < 0 ? brands.length : index,
       line: match?.[1]?.toLowerCase(),
+      // Compare only the version (GPT 6.10, Claude 5-5), never the product name.
+      version: id.match(/\d+(?:[.-]\d+)*/)?.[0] ?? '',
       firstSeen: Number.isFinite(firstSeen) ? firstSeen : undefined,
       favorite: false,
     };

@@ -4,12 +4,17 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import WebsiteResult from '../WebsiteResult';
 
-jest.mock('~/hooks', () => ({ useLocalize: () => (key: string) => key }));
+jest.mock('~/hooks', () => ({
+  useLocalize: () => (key: string, values?: string[]) =>
+    key === 'com_ui_website_view' ? `View ${values?.[0]}` : key,
+}));
 jest.mock('@librechat/chat/react', () => ({
   useMessageContext: () => ({ conversationId: 'work' }),
 }));
 
 const previewUrl = 'https://0123456789abcdef0123456789abcdef.preview.example.org/#item-1';
+const input = { conversationId: 'work', version: 'v2' };
+const endpoint = '/api/garden/website/view';
 const attempt = 'a'.repeat(32);
 const opening = { data: { status: 'opening', previewUrl, attempt } };
 const receipt = { data: { status: 'viewed' } };
@@ -19,7 +24,7 @@ afterEach(() => {
   global.fetch = originalFetch;
 });
 
-function show(status = 'ready') {
+function show(status = 'ready', version = 'v2') {
   const page = {
     status: 200,
     headers: new Headers({ 'X-Garden-Version': 'v2' }),
@@ -36,7 +41,8 @@ function show(status = 'ready') {
   const open = jest.spyOn(window, 'open').mockReturnValue(tab as unknown as Window);
   const output = JSON.stringify({
     status,
-    version: 'v2',
+    version,
+    summary: 'Replace logo',
     message: 'Look',
     productionUrl: 'https://example.org/#item-1',
     previewUrl: 'https://unverified.example.org',
@@ -59,7 +65,14 @@ function clickPreview() {
 test('a verified homepage loads before navigation and only then sends the receipt', async () => {
   const { tab, view, page } = show();
   view.mockResolvedValueOnce(opening).mockResolvedValueOnce(receipt);
-  expect(screen.getByRole('link')).toHaveAttribute('href', 'https://example.org/#item-1');
+  expect(screen.getByRole('status')).toHaveTextContent('Look');
+  expect(screen.getByText('Replace logo')).toBeVisible();
+  expect(screen.getByRole('button', { name: 'View v2' })).toBeEnabled();
+  const compare = screen.getByRole('link');
+  expect(compare).toHaveAttribute('href', 'https://example.org/#item-1');
+  fireEvent.click(compare);
+  expect(view).not.toHaveBeenCalled();
+  expect(fetchPage).not.toHaveBeenCalled();
   clickPreview();
   await waitFor(() => expect(view).toHaveBeenCalledTimes(2));
   expect(fetchPage).toHaveBeenCalledWith(
@@ -78,10 +91,9 @@ test('a verified homepage loads before navigation and only then sends the receip
   expect(tab.location.replace.mock.invocationCallOrder[0]).toBeLessThan(
     view.mock.invocationCallOrder[1],
   );
-  const input = { conversationId: 'work', version: 'v2' };
   expect(view.mock.calls.map(([url, data]) => [url, JSON.parse(String(data))])).toEqual([
-    ['/api/garden/website/view', input],
-    ['/api/garden/website/view', { ...input, opened: attempt }],
+    [endpoint, input],
+    [endpoint, { ...input, opened: attempt }],
   ]);
   expect(tab.opener).toBeNull();
 });
@@ -96,6 +108,7 @@ test('blocked popups do not record a view', async () => {
 
 test.each([
   ['invalid URL', { ...opening.data, previewUrl: 'javascript:alert(1)' }],
+  ['wrong action', { ...opening.data, status: 'viewed' }],
   ['missing attempt', { status: 'opening', previewUrl }],
   ['stale card', null],
 ] as const)('no public request or receipt for %s', async (_, data) => {
@@ -138,8 +151,9 @@ test.each(['opening', 'fetch', 'navigation'])('tab failure during %s', async (st
 
 async function expectNoReceipt({ tab, view }: ReturnType<typeof show>) {
   clickPreview();
-  expect(await screen.findByRole('alert')).toBeVisible();
+  expect(await screen.findByRole('alert')).toHaveTextContent('com_ui_website_view_failed');
   expect(view).toHaveBeenCalledTimes(1);
+  expect(JSON.parse(String(view.mock.calls[0][1]))).toEqual(input);
   expect(screen.getByRole('button')).toBeEnabled();
   if (!tab.closed) expect(tab.close).toHaveBeenCalled();
 }
@@ -158,11 +172,18 @@ test('a lost receipt requires a fresh click and never retries automatically', as
     .mockResolvedValueOnce({ data: { ...opening.data, attempt: next } })
     .mockResolvedValueOnce(receipt);
   clickPreview();
-  await waitFor(() => expect(view).toHaveBeenCalledTimes(4));
-  expect(JSON.parse(String(view.mock.calls[3][1])).opened).toBe(next);
+  await waitFor(() => expect(screen.getByRole('button')).toBeEnabled());
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(view.mock.calls.slice(2).map(([, data]) => JSON.parse(String(data)))).toEqual([
+    input,
+    { ...input, opened: next },
+  ]);
 });
 
-test('an unfinished build never offers a preview button', () => {
-  show('checking');
+test.each([
+  ['checking', 'v2'],
+  ['ready', ''],
+])('cannot open a %s result with version "%s"', (status, version) => {
+  show(status, version);
   expect(screen.queryByRole('button')).toBeNull();
 });

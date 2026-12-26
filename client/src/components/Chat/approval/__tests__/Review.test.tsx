@@ -2,7 +2,7 @@ import React from 'react';
 import { RecoilRoot } from 'recoil';
 import { ContentTypes } from 'librechat-data-provider';
 import { Provider as JotaiProvider, createStore } from 'jotai';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import {
   activeGenerationCreatedAtByConvoId,
@@ -25,41 +25,13 @@ jest.mock('@librechat/client', () => ({
   ...jest.requireActual('@librechat/client'),
   /** The approval card in each row is the chat package's, which localizes through this module. */
   useLocalize: () => jest.requireMock<{ useLocalize: () => unknown }>('~/hooks').useLocalize(),
-  Button: jest
-    .requireActual('react')
-    .forwardRef(
-      (
-        { children, ...props }: React.ButtonHTMLAttributes<HTMLButtonElement>,
-        ref: React.Ref<HTMLButtonElement>,
-      ) => (
-        <button ref={ref} {...props}>
-          {children}
-        </button>
-      ),
-    ),
-  TextareaAutosize: (props: React.TextareaHTMLAttributes<HTMLTextAreaElement>) => (
-    <textarea {...props} />
-  ),
-  TooltipAnchor: ({ render }: { render: React.ReactNode }) => render,
 }));
 
 jest.mock('~/hooks', () => ({
   useLocalize: () => (key: string, values?: Record<string | number, string | number>) => {
-    const labels: Record<string, string> = {
-      com_ui_review_action: 'Review 1 action',
-      com_ui_review_actions: `Review ${values?.[0]} actions`,
-      com_ui_review_create_file: `Create ${values?.[0]}`,
-      com_ui_review_run_command: 'Run command',
-      com_ui_proposed_contents: 'Proposed contents',
-      com_ui_proposed_command: 'Proposed command',
-      com_ui_decisions_selected: `${values?.[0]} of ${values?.[1]} decisions selected`,
-      com_ui_approve: 'Approve',
-      com_ui_website_version: `Version ${values?.[0]}`,
-      com_ui_reject: 'Reject',
-      com_ui_continue: 'Continue',
-      com_ui_collapse: 'Collapse',
-    };
-    return labels[key] ?? key;
+    if (key === 'com_ui_review_actions') return `Review ${values?.[0]} actions`;
+    if (key === 'com_ui_website_version') return `Version ${values?.[0]}`;
+    return key;
   },
 }));
 
@@ -205,6 +177,8 @@ describe('app composer review panel', () => {
     expect(store.get(pendingApprovalActionFamily('conversation-1'))).toBe(pendingAction);
   });
 
+  const revision = { version: 'v4', summary: 'Replace logo' };
+
   test.each([
     ['garden_website_publish', 'com_ui_website_publish', 'approve'],
     ['garden_website_publish', 'com_ui_cancel', 'reject'],
@@ -213,8 +187,8 @@ describe('app composer review panel', () => {
   ])('the %s card sends only one %s for the displayed revision', (name, button, decision) => {
     const store = createStore();
     const share = name === 'garden_website_share';
-    const version = 'v4';
-    const pending = singleAction(name, { version, summary: 'Replace logo' });
+    const { version } = revision;
+    const pending = singleAction(name, revision);
     const part: StoredContentPart = {
       type: ContentTypes.TOOL_CALL,
       tool_call: {
@@ -234,10 +208,17 @@ describe('app composer review panel', () => {
     );
     expect(screen.getByText('Replace logo')).toBeVisible();
     expect(screen.getByText('Version v4')).toBeVisible();
+    expect(screen.getByRole('heading')).toHaveTextContent(
+      share ? 'com_ui_website_share' : 'com_ui_website_publish',
+    );
     if (share) {
       expect(screen.getByText('com_ui_website_public_notice')).toBeVisible();
       expect(screen.queryByText('com_ui_website_publish')).toBeNull();
+    } else {
+      expect(screen.queryByText('com_ui_website_public_notice')).toBeNull();
+      expect(screen.queryByText('com_ui_website_share')).toBeNull();
     }
+    expect(screen.getByText('com_ui_website_expiry')).toBeVisible();
     expect(screen.getAllByRole('button')).toHaveLength(2);
     const submit = screen.getByRole('button', { name: button });
     fireEvent.click(submit);
@@ -250,16 +231,41 @@ describe('app composer review panel', () => {
     });
   });
 
+  test.each([
+    { version: '', summary: 'Replace logo' },
+    { version: 'v4', summary: ' ' },
+    { version: 'v4', summary: 'Replace logo', conversationId: 'other' },
+  ])('cannot confirm an incomplete or foreign card %j', ({ conversationId, ...args }) => {
+    const pending = singleAction('garden_website_publish', args);
+    renderReview(createStore(), {
+      ...pending,
+      conversationId: conversationId ?? pending.conversationId,
+    });
+    expect(screen.getByRole('alert')).toHaveTextContent('com_ui_website_unavailable');
+    expect(screen.queryByRole('button')).toBeNull();
+  });
+
+  test('a stale decision cannot be retried or reversed on the old card', () => {
+    const pending = singleAction('garden_website_publish', revision);
+    renderReview(createStore(), pending);
+    fireEvent.click(screen.getByRole('button', { name: 'com_ui_website_publish' }));
+    act(() => mockApprovalMutate.mock.calls[0][1].onError({ response: { status: 409 } }));
+    expect(screen.getByRole('alert')).toHaveTextContent('com_ui_website_unavailable');
+    expect(screen.getByRole('button', { name: 'com_ui_website_publish' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'com_ui_cancel' })).toBeDisabled();
+    expect(mockApprovalMutate).toHaveBeenCalledTimes(1);
+  });
+
   test('Continue sends the whole batch with the conversation fields through the app host', async () => {
     const jotaiStore = createStore();
     jotaiStore.set(activeGenerationCreatedAtByConvoId('conversation-1'), 1000);
     renderReview(jotaiStore, pendingAction);
 
     await screen.findByRole('region', { name: 'Review 2 actions' });
-    const approvals = screen.getAllByRole('button', { name: 'Approve' });
+    const approvals = screen.getAllByRole('button', { name: 'com_ui_approve' });
     fireEvent.click(approvals[0]);
     fireEvent.click(approvals[1]);
-    const submit = screen.getByRole('button', { name: 'Continue' });
+    const submit = screen.getByRole('button', { name: 'com_ui_continue' });
     expect(submit).toBeEnabled();
     fireEvent.click(submit);
 

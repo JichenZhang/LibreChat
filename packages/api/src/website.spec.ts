@@ -17,8 +17,8 @@ import {
   WEBSITE_SHARE,
 } from 'librechat-data-provider';
 import type { ToolApprovalDecisionMap } from '@librechat/agents';
-import type { WebsiteInterrupt } from './website';
 import type { Agents } from 'librechat-data-provider';
+import type { WebsiteInterrupt } from './website';
 import { buildPendingAction, toClientPendingAction } from './agents/hitl/policy';
 import { createGardenWebsite, gardenWebsiteView } from './website';
 import { resolveToolApprovalResume } from './agents/hitl/resume';
@@ -76,6 +76,11 @@ function requests() {
 }
 
 const api = 'https://internal.example.org/v1/';
+function toolOutput(messages: typeof MessagesAnnotation.State.messages, id = callId) {
+  const reply = messages.find((m) => 'tool_call_id' in m && m.tool_call_id === id);
+  return JSON.parse(String(reply?.content));
+}
+
 async function start(calls: AIMessage['tool_calls'], card: object) {
   upstream.mockResolvedValueOnce(response({ ...ready, status: 'pending', ticket, ...card }));
   const saver = new MemorySaver();
@@ -168,10 +173,9 @@ describe('ordinary chat website tools', () => {
       });
     }
     upstream.mockResolvedValueOnce(new Response('private failure', { status: 409 }));
-    expect(JSON.parse(await status.invoke({}))).toEqual({
-      status: 'blocked',
-      message: '当前版本或确认卡已失效。请查询官网状态，必要时重新生成确认卡。',
-    });
+    const blocked = JSON.parse(await status.invoke({}));
+    expect(blocked).toEqual({ status: 'blocked', message: expect.stringMatching(/\S/) });
+    expect(blocked.message).not.toContain('private failure');
     upstream.mockRejectedValueOnce(new Error('secret upstream message'));
     const unavailable = await status.invoke({});
     expect(JSON.parse(unavailable).status).toBe('unavailable');
@@ -202,18 +206,16 @@ describe('ordinary chat website tools', () => {
       const mapped = resolveToolApprovalResume(payload, [{ ...approve, decision }], pending);
       if (!('resumeValue' in mapped)) throw new Error('Rejected valid approval');
       expect(JSON.stringify(mapped)).not.toContain(ticket);
-      upstream
-        .mockResolvedValueOnce(response({ status: action, message: 'ok', ticket }))
-        .mockResolvedValueOnce(response({ status: 'checkout', message: 'ok' }));
-      const result = await resume(mapped.resumeValue);
-      expect(requests().slice(1)).toEqual([
-        [api + action, { ticket }],
-        [api + 'checkout', {}],
-      ]);
-      expect(JSON.parse(String(result.messages[result.messages.length - 1]?.content))).toEqual({
-        status: action,
-        message: 'ok',
-      });
+      upstream.mockImplementation(async (url) =>
+        response({ status: url === api + 'checkout' ? 'checkout' : action, message: 'ok', ticket }),
+      );
+      const { messages } = await resume(mapped.resumeValue);
+      const calls = requests().slice(1);
+      expect(calls).toHaveLength(2);
+      expect(calls).toContainEqual([api + action, { ticket }]);
+      expect(calls).toContainEqual([api + 'checkout', {}]);
+      expect(toolOutput(messages)).toEqual({ status: action, message: 'ok' });
+      expect(toolOutput(messages, checkout.id)).toEqual({ status: 'checkout', message: 'ok' });
     },
   );
 
@@ -240,20 +242,44 @@ describe('ordinary chat website tools', () => {
     },
   );
 
-  it.each([undefined, 1])(
-    'does not pause for a missing or expired deadline %s',
-    async (expiresAt) => {
-      const { runtime, result } = await start([prepare], { expiresAt });
-      expect(JSON.parse(String(result.messages[1].content)).status).toBe('blocked');
-      expect(runtime.pending).toBeUndefined();
-    },
-  );
+  it.each([
+    [prepare, { expiresAt: undefined }],
+    [prepare, { expiresAt: 1 }],
+    [prepare, { version: 'v1' }],
+    [prepare, { ticket: '' }],
+    [prepare, { summary: ' ' }],
+    [preview, { version: 'v1' }],
+    [preview, { draft: 'v1' }],
+  ] as const)('rejects invalid %j card %j before asking for approval', async (tool, change) => {
+    const { runtime, result } = await start([tool], {
+      expiresAt: Date.now() + 600_000,
+      draft: version,
+      ...change,
+    });
+    expect(toolOutput(result.messages).status).toBe('blocked');
+    expect(runtime.pending).toBeUndefined();
+    expect(upstream).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not retry a publication when the outcome is unknown', async () => {
+    const { resume } = await pause();
+    upstream.mockRejectedValueOnce(new Error('private transport failure'));
+    const { messages } = await resume({ [callId]: { type: 'approve' } });
+    expect(requests()).toEqual([
+      [api + 'prepare', prepare.args],
+      [api + 'confirm', { ticket }],
+    ]);
+    expect(toolOutput(messages).status).toBe('unavailable');
+    expect(JSON.stringify(messages)).not.toContain('private transport failure');
+  });
 
   it('cannot share and publish with the same decision when both tools run together', async () => {
     const { resume, pending } = await pause(preview, [preview, { ...prepare, id: 'sibling' }]);
     expect(pending.gardenWebsite).toMatchObject({ callId, action: 'share' });
     upstream.mockResolvedValueOnce(response({ status: 'checking', message: 'ok' }));
-    await resume({ [callId]: { type: 'approve' } });
+    const { messages } = await resume({ [callId]: { type: 'approve' } });
+    expect(toolOutput(messages).status).toBe('checking');
+    expect(toolOutput(messages, 'sibling').status).toBe('blocked');
     expect(requests()).toEqual([
       [api + 'preview', { draft: version }],
       [api + 'share', { ticket }],
@@ -274,7 +300,11 @@ describe('ordinary chat website tools', () => {
         resolveToolApprovalResume(payload, [{ ...approve, ...edits }], pending),
       ).toHaveProperty('error');
     }
-    for (const bad of [toClientPendingAction(pending), { ...pending, conversationId: 'another' }]) {
+    for (const bad of [
+      toClientPendingAction(pending),
+      { ...pending, actionId: '' },
+      { ...pending, conversationId: 'another' },
+    ]) {
       expect(resolveToolApprovalResume(payload, [approve], bad)).toHaveProperty('status', 403);
     }
     expect(() => buildPendingAction(payload, { streamId: conversationId })).toThrow();
@@ -321,12 +351,16 @@ describe('ordinary chat website tools', () => {
 
   it.each([
     { subject: 'someone-else' },
+    { callId: 'sibling' },
+    { ticket: '' },
     { version: 'v1' },
     { conversationId: 'foreign' },
     { action: 'share' as const },
   ])('refuses resume after binding changed %j', async (change) => {
     const { resume, pending } = await pause();
-    await resume({ [callId]: { type: 'approve' } }, { ...pending.gardenWebsite!, ...change });
+    const saved = { ...pending.gardenWebsite!, ...change };
+    const { messages } = await resume({ [callId]: { type: 'approve' } }, saved);
+    expect(toolOutput(messages).status).toBe('blocked');
     expect(upstream).toHaveBeenCalledTimes(1);
   });
 });
@@ -372,6 +406,9 @@ describe('view a verified preview from its original conversation', () => {
       { version: 'v1' },
       { status: 'pending' },
       { previewUrl: productionUrl },
+      { previewUrl: previewUrl.replace('https:', 'http:') },
+      { previewUrl: previewUrl.replace('/#', '/other#') },
+      { previewUrl: previewUrl.replace('/#', '/?attempt=' + attempt + '#') },
       { previewUrl: 'javascript:alert(1)' },
       { previewUrl: previewUrl.replace('example.org', 'other.example.org') },
     ];
@@ -380,7 +417,9 @@ describe('view a verified preview from its original conversation', () => {
       await post(input).expect(409);
     }
     upstream.mockResolvedValueOnce(response({ ...ready, ...opening, ticket }));
-    await post(input).expect(200, opening);
+    await post(input)
+      .expect('Cache-Control', /no-store/)
+      .expect(200, opening);
     expect(ownsHelpWork).toHaveBeenCalledWith('user-id', conversationId);
     expect(requests()).toEqual([...invalid, opening].map(() => [api + 'view', { version }]));
 

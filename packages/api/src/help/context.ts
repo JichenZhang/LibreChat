@@ -66,6 +66,7 @@ export async function captureHelpContext(
     source.attachments?.length && req ? await captureHelpAttachments(req, db, source, deps) : [];
   const context = {
     captured_at: now,
+    previousMessageId: ordered[0]?.parentMessageId,
     selection: {
       kind: 'chat' as const,
       conversationId: source.conversationId,
@@ -75,7 +76,7 @@ export async function captureHelpContext(
     label:
       'Selected chat branch; at most 16 messages, 16384 characters per message; attachment content only when explicitly selected',
     evidence: [
-      ...rows.map((row) => messageEvidence(source.conversationId, row, now)),
+      ...ordered.map((row) => messageEvidence(source.conversationId, row!, now)),
       ...attachments,
     ],
   };

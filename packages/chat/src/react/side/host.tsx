@@ -59,6 +59,8 @@ export interface SideChatHost {
     conversation: Pick<TConversation, 'conversationId' | 'endpoint' | 'agent_id'>,
     options?: SideChatOptions,
   ) => FollowedChat;
+  /** Return false when blocked, true when opened, undefined for ordinary in-page navigation. */
+  openSeparate?: (conversation: TConversation, draft: string) => boolean | undefined;
   /** Opens the conversation as the page's main one. */
   useOpenConversation: () => (conversation: TConversation) => void;
   /** Whether the panel is a modal sheet over the chat rather than a region beside it. */

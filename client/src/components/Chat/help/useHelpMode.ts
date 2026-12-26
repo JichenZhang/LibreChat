@@ -6,7 +6,11 @@ import useHelpSession from './useHelpSession';
 export default function useHelpMode(nativeHelp = false) {
   const { pathname, search } = useLocation();
   const requested = new URLSearchParams(search).has('gardenHelp');
-  const session = useHelpSession(requested || nativeHelp);
+  const selected = /^\/c\/([a-f0-9-]{36})$/i.exec(pathname)?.[1];
+  const session = useHelpSession(
+    requested || nativeHelp,
+    selected ? 'conversation=' + selected : '',
+  );
   const path = session.data ? `/c/${encodeURIComponent(session.data.conversationId)}` : '';
   return { requested, session, path, isHelp: !!path && pathname === path };
 }

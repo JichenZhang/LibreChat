@@ -805,7 +805,7 @@ const ChatForm = memo(function ChatForm({
               <AskUserQuestionPopover conversationId={conversationId} textAreaRef={textAreaRef} />
             </Suspense>
           )}
-          {index === 0 && conversationId != null && (
+          {(index === 0 || conversation?.gardenHelp === true) && conversationId != null && (
             <PendingToolApprovalPanel
               conversationId={conversationId}
               triggerRef={approvalTriggerRef}

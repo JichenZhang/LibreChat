@@ -10,7 +10,13 @@ type Result = Partial<HelpReceipt> & {
   cancelled?: boolean;
   error?: { code: string; retryable?: boolean };
 };
-export default function HelpReceiptView({ output }: { output?: string }) {
+export default function HelpReceiptView({
+  output,
+  conversationId,
+}: {
+  output?: string;
+  conversationId?: string | null;
+}) {
   const localize = useLocalize();
   const [checked, setChecked] = useState<Result | null>(null);
   const [busy, setBusy] = useState(false);
@@ -28,7 +34,7 @@ export default function HelpReceiptView({ output }: { output?: string }) {
       setChecked(
         await request.post(
           `/api/garden/help/submissions/${encodeURIComponent(initial.submission_id)}/retry`,
-          {},
+          conversationId ? { conversationId } : {},
         ),
       );
     } catch {
@@ -55,7 +61,7 @@ export default function HelpReceiptView({ output }: { output?: string }) {
     <div
       role="status"
       aria-live="polite"
-      className="space-y-2 border-y border-border-light py-3 text-base"
+      className="border-border-light space-y-2 border-y py-3 text-base"
     >
       <p>{message}</p>
       {saved && (

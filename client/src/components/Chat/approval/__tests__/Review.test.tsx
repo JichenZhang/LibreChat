@@ -119,6 +119,82 @@ describe('app composer review panel', () => {
     jest.clearAllMocks();
   });
 
+  test('a single decision inside a Help pane resumes only its own action', async () => {
+    const store = createStore();
+    const id = 'help-A';
+    const side = {
+      ...chatContextValue!,
+      index: 3,
+      conversation: { ...chatContextValue!.conversation!, conversationId: id, gardenHelp: true },
+    };
+    const pending: Agents.PendingAction = {
+      ...pendingAction,
+      conversationId: id,
+      actionId: 'help-action',
+      payload: {
+        type: 'tool_approval',
+        action_requests: [
+          {
+            name: 'help_submit_feedback',
+            tool_call_id: 'help-call',
+            arguments: {
+              package_json: JSON.stringify({
+                shared: { title: 'Synthetic only' },
+                summary: {},
+                evidence: [],
+              }),
+            },
+          },
+        ],
+        review_configs: [
+          {
+            action_name: 'help_submit_feedback',
+            tool_call_id: 'help-call',
+            allowed_decisions: ['approve', 'reject'],
+          },
+        ],
+      },
+    };
+    store.set(pendingApprovalActionFamily('conversation-1'), pendingAction);
+    store.set(pendingApprovalActionFamily(id), pending);
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <RecoilRoot>
+          <JotaiProvider store={store}>
+            <ChatSettingsContext.Provider value={{ ...defaultChatSettings, getEphemeralAgent }}>
+              <ChatContext.Provider value={chatContextValue}>
+                <ApprovalProvider pendingAction={pendingAction}>
+                  <ChatContext.Provider value={side}>
+                    <ApprovalProvider pendingAction={pending}>
+                      <PendingToolApprovalPanel conversationId={id} />
+                    </ApprovalProvider>
+                  </ChatContext.Provider>
+                </ApprovalProvider>
+              </ChatContext.Provider>
+            </ChatSettingsContext.Provider>
+          </JotaiProvider>
+        </RecoilRoot>
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByText('Synthetic only')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'com_ui_help_submit' }));
+    expect(mockApprovalMutate).toHaveBeenCalledTimes(1);
+    expect(mockApprovalMutate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        conversationId: id,
+        actionId: 'help-action',
+        decisions: [
+          expect.objectContaining({
+            tool_call_id: 'help-call',
+            decision: 'approve',
+            scope: 'once',
+          }),
+        ],
+      }),
+      expect.any(Object),
+    );
+    expect(store.get(pendingApprovalActionFamily('conversation-1'))).toBe(pendingAction);
+  });
   test('Continue sends the whole batch with the conversation fields through the app host', async () => {
     const jotaiStore = createStore();
     jotaiStore.set(pendingApprovalActionFamily('conversation-1'), pendingAction);

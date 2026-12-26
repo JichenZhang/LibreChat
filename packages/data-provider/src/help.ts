@@ -38,12 +38,15 @@ export type HelpSourceSelection =
   | { kind: 'settings'; tab: string; section?: string };
 export interface HelpTurnContext {
   origin_message_id?: string;
+  /** Older pages the assistant actually consulted, separate from the initial selection. */
+  earlier?: HelpEvidence[];
   context: HelpContext | null;
   status: 'captured' | 'none' | 'unavailable';
 }
 export interface HelpContext {
   evidence: HelpEvidence[];
   captured_at: string;
+  previousMessageId?: string;
   label: string;
   /** Server-verified selection at the originating message's send. */
   selection?: HelpSourceSelection;

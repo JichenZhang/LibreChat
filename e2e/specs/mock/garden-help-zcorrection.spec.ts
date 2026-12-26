@@ -56,7 +56,7 @@ test('send binds current branch; reading another entry cannot mutate it; native 
       .collection('messages')
       .countDocuments({ user: String(user!._id), 'metadata.gardenHelpContext': { $exists: true } });
     await page.getByRole('button', { name: 'Garden Help', exact: true }).click();
-    const frame = page.frameLocator('iframe[title="Garden Help"]');
+    const frame = page.locator('[data-side-chat]');
     const input = frame.getByRole('textbox', { name: 'Message input' });
     await expect(input).toBeVisible();
     expect(
@@ -66,7 +66,7 @@ test('send binds current branch; reading another entry cannot mutate it; native 
       }),
     ).toBe(before);
     const popup = page.waitForEvent('popup');
-    await page.getByRole('button', { name: 'Expand', exact: true }).click();
+    await page.getByRole('button', { name: 'Expand in a new tab', exact: true }).click();
     const expanded = await popup;
     const expandedInput = expanded.getByRole('textbox', { name: 'Message input' });
     await expandedInput.fill('E2E_REPLY:H1_FIRST_HELP');
@@ -93,7 +93,7 @@ test('send binds current branch; reading another entry cannot mutate it; native 
     const otherWorkId = new URL(other.url()).pathname.split('/').pop()!;
     await other.getByRole('button', { name: 'Garden Help', exact: true }).click();
     const otherInput = other
-      .frameLocator('iframe[title="Garden Help"]')
+      .locator('[data-side-chat]')
       .getByRole('textbox', { name: 'Message input' });
     await expect(otherInput).toBeVisible();
     expect(
@@ -103,7 +103,7 @@ test('send binds current branch; reading another entry cannot mutate it; native 
     await otherInput.press('Enter');
     await expect(
       other
-        .frameLocator('iframe[title="Garden Help"]')
+        .locator('[data-side-chat]')
         .getByText('E2E reply H1_OTHER_HELP', { exact: true })
         .last(),
     ).toBeVisible();
@@ -111,12 +111,14 @@ test('send binds current branch; reading another entry cannot mutate it; native 
       (await db.collection('messages').findOne({ text: 'E2E_REPLY:H1_OTHER_HELP' }))?.metadata
         .gardenHelpContext.context.selection.conversationId,
     ).toBe(otherWorkId);
+    expect(await other.locator('[data-side-chat]').getAttribute('data-side-chat')).not.toBe(
+      first!.conversationId,
+    );
     await other.close();
-    await db
-      .collection('messages')
-      .updateMany({ conversationId: workId }, { $set: { text: 'LATER EDIT MUST NOT RECAPTURE' } });
-    await db.collection('messages').deleteMany({ conversationId: workId });
-    // This tab's continuation retains its own branch context after the other tab sends.
+    await frame.getByRole('button', { name: 'Close', exact: true }).click();
+    await sendMessageAndWaitForCompletion(page, 'E2E_REPLY:H1_FRESH_ERROR');
+    await page.getByRole('button', { name: 'Garden Help', exact: true }).click();
+    await expect(frame).toHaveAttribute('data-side-chat', first!.conversationId);
     const choice =
       'P2，E2E_GARDEN_HELP_SUBMIT H1_TIMESTAMP_AND_DELETE E2E_HELP_EVIDENCE=' +
       captured.context.evidence[0].source.id +
@@ -132,9 +134,11 @@ test('send binds current branch; reading another entry cannot mutate it; native 
       user: String(user!._id),
       text: choice,
     });
-    expect(paused!.metadata.gardenHelpContext).toEqual(
-      expect.objectContaining({ context: captured.context, status: 'captured' }),
-    );
+    const origin = paused!.metadata.gardenHelpContext;
+    expect(origin.status).toBe('captured');
+    expect(origin.context.selection.conversationId).toBe(workId);
+    expect(JSON.stringify(origin.context.evidence)).toContain('H1_FRESH_ERROR');
+    expect(JSON.stringify(origin.context.evidence)).not.toContain('H1_OTHER_WORK');
     expect(paused!.updatedAt.getTime()).toBeGreaterThan(paused!.createdAt.getTime());
     // The real pause just re-saved the user message. No test patch replaces that write.
     await db.collection('messages').deleteMany({ user: String(user!._id), conversationId: workId });
@@ -174,7 +178,7 @@ test('send binds current branch; reading another entry cannot mutate it; native 
         Origin: 'http://127.0.0.1:25483',
         'Sec-Fetch-Site': 'same-origin',
       },
-      data: {},
+      data: { conversationId: first!.conversationId },
     });
     const receipt = await retry.json();
     expect(receipt.feedback_id).toBe(new URL(ownURL).searchParams.get('id'));
@@ -192,7 +196,7 @@ test('send binds current branch; reading another entry cannot mutate it; native 
     await history.screenshot({ path: resolve(evidence, 'H1-R1-native-history.png') });
     await history.close();
     await page
-      .getByRole('region', { name: 'Garden Help', exact: true })
+      .locator('[data-side-chat]')
       .getByRole('button', { name: 'Close', exact: true })
       .click();
     await page.getByTestId('nav-user').click();
@@ -277,7 +281,7 @@ test('document entry stages only a descriptor; actual send captures its exact au
       .countDocuments({ 'metadata.gardenHelpContext': { $exists: true } });
     await page.goto('http://127.0.0.1:25482/nas/windows/');
     await page.getByRole('link', { name: '就此节求助', exact: true }).first().click();
-    const frame = page.frameLocator('iframe[title="Garden Help"]');
+    const frame = page;
     const input = frame.getByRole('textbox', { name: 'Message input' });
     await expect(input).toBeVisible();
     expect(

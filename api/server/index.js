@@ -101,6 +101,7 @@ const {
   publicPageHeaders,
 } = require('@librechat/api');
 const { connectDb, indexSync } = require('~/db');
+const migrateGardenHelpThreadIndex = require('~/db/gardenHelpThreadIndex');
 const {
   updateAccessPermissions,
   sweepOrphanedPreviews,
@@ -254,6 +255,7 @@ const startServer = async () => {
     axios.defaults.headers.common['Accept-Encoding'] = 'gzip';
   }
   await connectDb();
+  await migrateGardenHelpThreadIndex(mongoose.models.Conversation.collection);
 
   logger.info('Connected to MongoDB');
   indexSync().catch((err) => {

@@ -1,4 +1,9 @@
-import type { HelpApprovedExport, HelpContext, HelpTurnContext } from 'librechat-data-provider';
+import type {
+  HelpApprovedExport,
+  HelpContext,
+  HelpTurnContext,
+  HelpEvidence,
+} from 'librechat-data-provider';
 import type { Model } from 'mongoose';
 import type { IConversation, IMongoFile } from '~/types';
 
@@ -11,6 +16,13 @@ export interface HelpSourceMessage {
   truncated: boolean;
 }
 export interface HelpChatMethods {
+  ownsHelpWork(user: string, conversationId: string): Promise<boolean>;
+  retainHelpPage(
+    user: string,
+    conversationId: string,
+    messageId: string,
+    evidence: HelpEvidence[],
+  ): Promise<boolean>;
   readHelpTurnContext(
     user: string,
     conversationId: string,
@@ -31,6 +43,7 @@ export interface HelpChatMethods {
     user: string,
     conversationId: string,
   ): Promise<{
+    gardenHelpWorkId?: string;
     gardenHelpContext?: HelpContext;
     gardenHelpExports?: HelpApprovedExport[];
   } | null>;
@@ -57,13 +70,34 @@ export interface HelpChatMethods {
     fileId: string,
     includeContent?: boolean,
   ): Promise<IMongoFile | null>;
-  readHelpBranchIds(user: string, conversationId: string, leaf: string): Promise<string[]>;
+  readHelpBranchIds(
+    user: string,
+    conversationId: string,
+    leaf: string,
+    count?: number,
+  ): Promise<string[]>;
 }
 
 /** Private context/approval state lives on its native chat and is deleted with that chat. */
 export function createHelpChatMethods(mongoose: typeof import('mongoose')): HelpChatMethods {
   const conversations = () => mongoose.models.Conversation as Model<IConversation>;
   return {
+    async ownsHelpWork(user, conversationId) {
+      return !!(await conversations().exists({ user, conversationId, gardenHelp: { $ne: true } }));
+    },
+    async retainHelpPage(user, conversationId, messageId, evidence) {
+      const result = await mongoose.models.Message.updateOne(
+        {
+          user,
+          conversationId,
+          messageId,
+          'metadata.gardenHelpContext.context.selection.kind': 'chat',
+        },
+        { $push: { 'metadata.gardenHelpContext.earlier': { $each: evidence } } },
+        { timestamps: false },
+      );
+      return result.matchedCount === 1;
+    },
     async readHelpTurnContext(user, conversationId, ids) {
       const rows = await mongoose.models.Message.find({
         user,
@@ -147,25 +181,33 @@ export function createHelpChatMethods(mongoose: typeof import('mongoose')): Help
       }
       return file;
     },
-    async readHelpBranchIds(user, conversationId, leaf) {
-      const rows = await mongoose.models.Message.find({ user, conversationId })
-        .select('messageId parentMessageId')
-        .sort({ createdAt: -1 })
-        .limit(1000)
-        .lean<{ messageId: string; parentMessageId: string }[]>();
-      const parents = new Map<string, string>(
-        rows.map((row: { messageId: string; parentMessageId: string }) => [
-          row.messageId,
-          row.parentMessageId,
-        ]),
-      );
-      const ids: string[] = [];
-      let id = leaf;
-      while (id && parents.has(id) && ids.length < 1000 && !ids.includes(id)) {
-        ids.push(id);
-        id = parents.get(id) ?? '';
+    async readHelpBranchIds(user, conversationId, leaf, count) {
+      if (!leaf) return [];
+      // Insertion order is not branch order. A delayed parent can even be newer than its child.
+      const ids = new Set<string>();
+      const parents = new Map<string, string>();
+      let next: string | undefined = leaf;
+      const rows = mongoose.models.Message.find({ user, conversationId })
+        .select('-_id messageId parentMessageId')
+        .sort({ createdAt: -1, _id: -1 })
+        .lean()
+        .cursor();
+      for await (const row of rows) {
+        parents.set(row.messageId, row.parentMessageId);
+        while (next && parents.has(next) && !ids.has(next)) {
+          ids.add(next);
+          next = parents.get(next);
+          if (count && ids.size === count) break;
+        }
+        if (
+          !next ||
+          next === '00000000-0000-0000-0000-000000000000' ||
+          ids.has(next) ||
+          (count && ids.size === count)
+        )
+          break;
       }
-      return ids;
+      return [...ids];
     },
     async ensureHelpChat(user, conversationId, preset) {
       try {
@@ -196,7 +238,7 @@ export function createHelpChatMethods(mongoose: typeof import('mongoose')): Help
     async readHelpChat(user, conversationId) {
       return conversations()
         .findOne({ user, conversationId, gardenHelp: true })
-        .select('gardenHelpContext gardenHelpExports')
+        .select('gardenHelpWorkId gardenHelpContext gardenHelpExports')
         .lean();
     },
     async replaceHelpContext(user, conversationId, context) {

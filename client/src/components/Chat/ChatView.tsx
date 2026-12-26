@@ -28,14 +28,13 @@ import { useChatSettings } from '~/Providers/ChatSettingsContext';
 import ApprovalProvider from './Messages/Content/ApprovalContext';
 import { preloadMessages, renderMessages } from './Messages/load';
 import ConversationStarters from './Input/ConversationStarters';
-import { helpChannelId, receiveHelpEntry } from './help/entry';
 import ProjectBadge from '~/components/Projects/ProjectBadge';
 import { OwnerTextProvider } from './Messages/PrivateText';
 import { TargetContext } from '~/Providers/TargetContext';
 import { useAddedResponse, useLocalize } from '~/hooks';
 import PlaygroundHost from './Playground/Host';
-import { getDraft, setDraft } from '~/utils';
 import useHelpMode from './help/useHelpMode';
+import { takeHelpDraft } from './help/entry';
 import useTarget from '~/hooks/Chat/target';
 import HelpStarters from './help/Starters';
 import Presentation from './Presentation';
@@ -44,6 +43,7 @@ import ChatForm from './Input/ChatForm';
 import HelpSource from './help/Source';
 import { TraceSurface } from './Trace';
 import HelpMount from './help/Mount';
+import { setDraft } from '~/utils';
 import Lia from '~/components/Lia';
 import Watching from './Watching';
 import AskHost from './AskHost';
@@ -85,13 +85,11 @@ function warmMessages() {
 function HelpConversationEffects({
   methods,
   conversationId,
-  userId,
   isLoading,
   isSubmitting,
 }: {
   methods: UseFormReturn<ChatFormValues>;
   conversationId?: string;
-  userId?: string;
   isLoading: boolean;
   isSubmitting: boolean;
 }) {
@@ -104,67 +102,22 @@ function HelpConversationEffects({
 
   useEffect(() => {
     if (!saveDrafts || !conversationId || isSubmitting) return;
-    // Following a document entry unloads the embedded native view. Complete
-    // its pending draft synchronously through the existing draft store, even
-    // when navigation beats autosave's short input debounce.
     const save = () => setDraft({ id: conversationId, value: methods.getValues('text') });
     window.addEventListener('pagehide', save);
     return () => window.removeEventListener('pagehide', save);
   }, [saveDrafts, conversationId, isSubmitting, methods]);
   useEffect(() => {
-    if (!isLoading) methods.setFocus('text');
-    const escape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && window.parent !== window)
-        window.parent.postMessage({ type: 'garden-help-close' }, location.origin);
-    };
-    window.addEventListener('keydown', escape);
-    return () => window.removeEventListener('keydown', escape);
-  }, [isLoading, methods]);
+    if (isLoading || !conversationId) return;
+    const draft = takeHelpDraft(conversationId);
+    if (draft !== undefined) methods.setValue('text', draft);
+    methods.setFocus('text');
+  }, [conversationId, isLoading, methods]);
 
   const wasHelpSubmitting = useRef(false);
   useEffect(() => {
     if (wasHelpSubmitting.current && !isSubmitting) void refetchMessages();
     wasHelpSubmitting.current = isSubmitting;
   }, [isSubmitting, refetchMessages]);
-  const receivingHelpDraft = useRef(false);
-  useEffect(() => {
-    if (!userId || !conversationId) return;
-    const channel = new BroadcastChannel('garden-help:' + userId + ':' + helpChannelId(userId));
-    channel.onmessage = (
-      event: MessageEvent<{
-        type: string;
-        text?: string;
-        entryId?: string;
-        previousMessageId?: string;
-        messageId?: string;
-      }>,
-    ) => {
-      if (event.data.type === 'consumed') {
-        receiveHelpEntry(userId, event.data);
-        return;
-      }
-      if (event.data.type !== 'draft' || typeof event.data.text !== 'string') return;
-      receivingHelpDraft.current = true;
-      methods.setValue('text', event.data.text);
-      receivingHelpDraft.current = false;
-    };
-    const watch = methods.watch((value) => {
-      if (!receivingHelpDraft.current)
-        channel.postMessage({ type: 'draft', text: value.text ?? '' });
-    });
-    const refresh = () => {
-      if (isSubmitting) return;
-      void refetchMessages();
-      const draft = getDraft(conversationId);
-      if (draft !== undefined) methods.setValue('text', draft ?? '');
-    };
-    window.addEventListener('focus', refresh);
-    return () => {
-      watch.unsubscribe();
-      channel.close();
-      window.removeEventListener('focus', refresh);
-    };
-  }, [userId, conversationId, isSubmitting, methods, refetchMessages]);
   return null;
 }
 
@@ -220,7 +173,6 @@ function ChatViewScreen({
         <HelpConversationEffects
           methods={methods}
           conversationId={conversationId}
-          userId={helpSession.data?.userId}
           isLoading={isLoading}
           isSubmitting={isSubmitting}
         />
@@ -244,7 +196,31 @@ function ChatViewScreen({
         renderMessages={renderMessages}
         landing={
           helpMode ? (
-            <div className="text-text-primary p-4 text-base">{localize('com_ui_help_title')}</div>
+            <div className="text-text-primary max-w-3xl space-y-2 p-4 text-base">
+              <h2>{localize('com_ui_help_title')}</h2>
+              {helpSession.data?.context?.selection?.kind === 'document' &&
+              helpSession.data.context.selection.id.startsWith('tender-radar/') ? (
+                <>
+                  <p>
+                    {localize('com_ui_help_radar_edition', { 0: helpSession.data.context.label })}
+                  </p>
+                  <p>{localize('com_ui_help_radar_hint')}</p>
+                  <details>
+                    <summary>{localize('com_ui_help_radar_details')}</summary>
+                    {helpSession.data.context.evidence.map((item) => (
+                      <pre
+                        key={item.source.id}
+                        className="font-sans break-words whitespace-pre-wrap"
+                      >
+                        {item.text}
+                      </pre>
+                    ))}
+                  </details>
+                </>
+              ) : (
+                <p>{localize('com_ui_help_greeting')}</p>
+              )}
+            </div>
           ) : (
             <Landing centerFormOnLanding={centerFormOnLanding} />
           )

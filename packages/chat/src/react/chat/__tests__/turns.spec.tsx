@@ -143,6 +143,23 @@ function setup({
 }
 
 describe('useTurns', () => {
+  it('reads the work branch only at send and carries that position through the native payload', () => {
+    const source = { kind: 'chat' as const, conversationId: 'work-A', messageIds: ['morning'] };
+    const readHelpSource = jest.fn(() => source);
+    const chat = setup({
+      conversation: { ...agentsConversation, gardenHelp: true },
+      services: createTurnServices({ readHelpSource }),
+    });
+    expect(readHelpSource).not.toHaveBeenCalled();
+    source.messageIds = ['afternoon'];
+    chat.turns.ask({ text: 'follow up' });
+    expect(readHelpSource).toHaveBeenCalledWith(conversationId);
+    expect(createPayload(chat.submission()!).payload.gardenHelpSource).toEqual({
+      kind: 'chat',
+      conversationId: 'work-A',
+      messageIds: ['afternoon'],
+    });
+  });
   it('publishes the turn and marks the pane submitting', () => {
     const chat = setup();
 

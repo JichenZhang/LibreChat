@@ -9,10 +9,13 @@ import {
   captureHelpContext,
   createHelpTransport,
   helpConversationId,
+  helpThreadConversationId,
+  ownHelpConversationId,
   submitApprovedHelpExport,
   resolveGardenHelpConfig,
 } from './runtime';
 import { helpDocumentSource, readHelpKnowledge } from './workspace';
+import { captureHelpSelection } from './context';
 
 type HelpRequest = Request & { user?: IUser; config?: AppConfig };
 const wrap =
@@ -53,19 +56,77 @@ export function createGardenHelpRouter(db: HelpChatMethods, deps?: HelpDependenc
         const cfg = resolveGardenHelpConfig(req.config!.gardenHelp)!;
         const spec = req.config!.modelSpecs?.list?.find((item) => item.name === cfg.preset);
         if (!spec) return res.status(503).json({ error: { code: 'PRESET_UNAVAILABLE' } });
-        const id = helpConversationId(req.user!.id);
-        const created = await db.ensureHelpChat(req.user!.id, id, {
-          ...spec.preset,
-          spec: cfg.preset,
-          endpointType: 'custom',
-        });
-        const chat = await db.readHelpChat(req.user!.id, id);
+        const userId = req.user!.id;
+        const selector = z
+          .object({
+            conversation: z.string().uuid().optional(),
+            work: z.string().uuid().optional(),
+            thread: z.string().uuid().optional(),
+            document: z.string().min(1).max(128).optional(),
+            version: z
+              .string()
+              .regex(/^[a-f0-9]{64}$/)
+              .optional(),
+            section: z
+              .string()
+              .regex(/^\d{1,4}$/)
+              .optional(),
+            heading: z.string().max(512).optional(),
+          })
+          .strict()
+          .safeParse(req.query);
+        if (!selector.success) return res.status(400).json({ error: { code: 'INVALID_SOURCE' } });
+        const input = selector.data;
+        const selection = input.document
+          ? {
+              kind: 'document' as const,
+              id: input.document,
+              ...(input.version !== undefined && { version: input.version }),
+              ...(input.section !== undefined && { section: Number(input.section) }),
+              ...(input.heading !== undefined && { heading: input.heading }),
+            }
+          : null;
+        if (
+          (selection && !input.thread) ||
+          (input.conversation && input.thread) ||
+          (input.work && (input.conversation || input.thread)) ||
+          (!selection && (input.version != null || input.heading != null || input.section != null))
+        )
+          return res.status(400).json({ error: { code: 'INVALID_SOURCE' } });
+        if (input.work && !(await db.ownsHelpWork(userId, input.work))) return res.sendStatus(404);
+        let id = input.conversation ?? helpConversationId(userId);
+        if (input.work) id = helpThreadConversationId(userId, 'work:' + input.work);
+        if (input.thread)
+          id = helpThreadConversationId(userId, JSON.stringify([input.thread, selection]));
+        if (!ownHelpConversationId(userId, id)) return res.sendStatus(404);
+        const chat = await db.readHelpChat(userId, id);
+        if (input.conversation && !chat) return res.sendStatus(404);
+        let context = chat?.gardenHelpContext ?? null;
+        if (selection && !context) {
+          try {
+            context = await captureHelpSelection(req as ServerRequest, db, selection, deps);
+          } catch {
+            return res.status(409).json({ error: { code: 'SOURCE_UNAVAILABLE' } });
+          }
+        }
+        const created =
+          !chat &&
+          (await db.ensureHelpChat(userId, id, {
+            ...spec.preset,
+            ...(input.work && { gardenHelpWorkId: input.work }),
+            ...(selection && context && { gardenHelpContext: context }),
+            spec: cfg.preset,
+            endpointType: 'custom',
+          }));
+        if (selection && context && chat && !chat.gardenHelpContext) {
+          if (!(await db.replaceHelpContext(userId, id, context))) return res.sendStatus(404);
+        }
         return res.json({
           userId: req.user!.id,
           conversationId: id,
           created,
           subject: req.user!.openidId,
-          context: chat?.gardenHelpContext ?? null,
+          context,
           siteURL: cfg.siteURL,
           parentOrigins: cfg.parentOrigins,
         });
@@ -190,10 +251,13 @@ export function createGardenHelpRouter(db: HelpChatMethods, deps?: HelpDependenc
       try {
         const id = String(req.params.id);
         if (!/^[A-Za-z0-9_-]{16,128}$/.test(id)) return res.sendStatus(400);
-        const chat = await db.readHelpChat(req.user!.id, helpConversationId(req.user!.id));
+        const conversation = req.body?.conversationId ?? helpConversationId(req.user!.id);
+        if (!ownHelpConversationId(req.user!.id, conversation)) return res.sendStatus(404);
+        const chat = await db.readHelpChat(req.user!.id, conversation);
+        if (!chat) return res.sendStatus(404);
         const approved = chat?.gardenHelpExports?.find((item) => item.submission_id === id);
         const result = approved
-          ? await submitApprovedHelpExport(req, db, approved)
+          ? await submitApprovedHelpExport(req, db, approved, conversation)
           : await (
               await createHelpTransport(
                 resolveGardenHelpConfig(req.config!.gardenHelp)!,

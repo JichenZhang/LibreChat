@@ -70,6 +70,7 @@ const convoSchema: Schema<IConversation> = new Schema(
     },
     messages: [{ type: Schema.Types.ObjectId, ref: 'Message' }],
     gardenHelp: { type: Boolean },
+    gardenHelpWorkId: { type: String, immutable: true, select: false },
     gardenHelpContext: { type: Schema.Types.Mixed, select: false },
     gardenHelpExports: { type: [Schema.Types.Mixed], select: false, default: undefined },
     isTemporary: {
@@ -568,10 +569,6 @@ convoSchema.index(
 // index for MeiliSearch sync operations
 convoSchema.index({ _meiliIndex: 1, isTemporary: 1, expiredAt: 1 });
 
-convoSchema.index(
-  { user: 1, gardenHelp: 1 },
-  { unique: true, partialFilterExpression: { gardenHelp: true }, name: 'garden_help_chat_owner' },
-);
 // Bounded candidate pages for owner-scoped session inspection.
 convoSchema.index({ user: 1, tenantId: 1, endpoint: 1, _id: -1 });
 

@@ -1,4 +1,4 @@
-import { useRef, useMemo, useState, useEffect, useCallback } from 'react';
+import { useRef, useMemo, useState, useEffect, useCallback, useSyncExternalStore } from 'react';
 import { useStore } from 'jotai';
 import { useQueryClient } from '@tanstack/react-query';
 import { createGenerationTransport } from '@librechat/chat';
@@ -10,6 +10,7 @@ import {
 } from 'librechat-data-provider';
 import {
   filesFamily,
+  pendingApprovalActionFamily,
   useFollowChat,
   SIDE_CHAT_PANE,
   useUsageHandler,
@@ -34,6 +35,7 @@ import { createConversationCache } from '~/hooks/SSE/services';
 import { useConfiguredFooter } from '~/components/Chat/Footer';
 import SideChatSurface from '~/components/Chat/Side/Surface';
 import { retryTransientQuery } from '~/data-provider/retry';
+import { openHelpTab } from '~/components/Chat/help/entry';
 import useScaledMaxWidth from '~/hooks/useScaledMaxWidth';
 import { useChatTransport } from './ChatTransportContext';
 import { useChatSettings } from './ChatSettingsContext';
@@ -185,6 +187,26 @@ function useChat(
     onDetached: options?.onDetached,
     onIdle: options?.onIdle,
   });
+  const store = useStore();
+  const chat = followed.chat;
+  const pending = useSyncExternalStore(
+    useCallback((listener) => chat?.subscribe(listener) ?? (() => {}), [chat]),
+    () => chat?.pendingAction,
+  );
+  useEffect(() => {
+    if (
+      !pending ||
+      (pending.conversationId && pending.conversationId !== id) ||
+      pending.payload.type !== 'tool_approval' ||
+      pending.payload.action_requests[0]?.name !== 'help_submit_feedback'
+    )
+      return;
+    const slot = pendingApprovalActionFamily(id);
+    store.set(slot, pending);
+    return () => {
+      if (store.get(slot) === pending) store.set(slot, null);
+    };
+  }, [store, id, pending]);
   useAnnouncedRun(id, attached, followed);
   return followed;
 }
@@ -266,6 +288,7 @@ function useOpenConversation(): (conversation: TConversation) => void {
 export const appSideChatHost: SideChatHost = {
   useChat,
   useOpenConversation,
+  openSeparate: openHelpTab,
   useSheetLayout: () => useScaledMaxWidth(ARTIFACTS_SHEET_MAX_WIDTH),
   useClearsFooter: useConfiguredFooter,
   Surface: SideChatSurface,

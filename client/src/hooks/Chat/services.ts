@@ -24,6 +24,7 @@ import { useAgentsMapContext } from '~/Providers/AgentsMapContext';
 import { useChatSettings } from '~/Providers/ChatSettingsContext';
 import useCodeWorkspace from '~/hooks/Agents/useCodeWorkspace';
 import { cancelUploads } from '~/hooks/Files/useFileHandling';
+import { readHelpSource } from '~/components/Chat/help/entry';
 import useUserKey from '~/hooks/Input/useUserKey';
 import { isTargetReady } from './ask/guards';
 
@@ -93,6 +94,10 @@ export default function useTurnServices({
     logger,
     isTemporary,
     user: auth.user,
+    readHelpSource: (id) =>
+      auth.user?.id && conversation?.conversationId === id && conversation.gardenHelp === true
+        ? readHelpSource(auth.user.id, id, index === 0)
+        : undefined,
     modelSpecs: config.modelSpecs,
     getEndpointsConfig: () => queryClient.getQueryData<TEndpointsConfig>([QueryKeys.endpoints]),
     agentsMap,

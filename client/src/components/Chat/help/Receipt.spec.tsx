@@ -12,6 +12,7 @@ test('recoverable failure checks/retries the same approved ID without another ap
   (request.post as jest.Mock).mockResolvedValue({ feedback_id: '28', issue_id: '12' });
   render(
     <HelpReceiptView
+      conversationId="help-side"
       output={JSON.stringify({
         submission_id: 'same-approved-submission',
         error: { code: 'BUSY', retryable: true },
@@ -23,7 +24,7 @@ test('recoverable failure checks/retries the same approved ID without another ap
   await screen.findByText('com_ui_help_saved');
   expect(request.post).toHaveBeenCalledWith(
     '/api/garden/help/submissions/same-approved-submission/retry',
-    {},
+    { conversationId: 'help-side' },
   );
   expect(screen.queryByRole('button')).toBeNull();
 });

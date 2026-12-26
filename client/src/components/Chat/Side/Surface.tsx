@@ -1,16 +1,23 @@
 import { useRef, useMemo, useEffect, useLayoutEffect } from 'react';
+import { useAtomValue } from 'jotai';
 import { useForm } from 'react-hook-form';
-import { ChatContext, ComposerRestoreProvider } from '@librechat/chat/react';
+import {
+  ChatContext,
+  ComposerRestoreProvider,
+  pendingApprovalActionFamily,
+} from '@librechat/chat/react';
 import type { SideChatSurfaceProps } from '@librechat/chat/react';
 import type { AddedChatContract } from '~/hooks/Chat/contract';
 import type { ChatFormValues } from '~/common';
 import { useComposerPreferences } from '~/Providers/ComposerPreferencesContext';
 import DragDropWrapper from '~/components/Chat/Input/Files/DragDropWrapper';
+import ApprovalProvider from '../Messages/Content/ApprovalContext';
 import { useChatSettings } from '~/Providers/ChatSettingsContext';
 import { AddedChatContext, ChatFormProvider } from '~/Providers';
 import { getDraft, setDraft, settlePendingDraft } from '~/utils';
 import { TargetContext } from '~/Providers/TargetContext';
 import ChatForm from '~/components/Chat/Input/ChatForm';
+import HelpStarters from '../help/Starters';
 import useTarget from '~/hooks/Chat/target';
 
 /** A conversation beside the chat is compared with no other model. */
@@ -59,6 +66,7 @@ export default function SideChatSurface({
   );
   const sendable = ready && target.ready;
   const conversationId = conversation?.conversationId ?? '';
+  const pending = useAtomValue(pendingApprovalActionFamily(conversationId));
 
   /**
    * Words handed over with the conversation are already in the field, as the panel's draft.
@@ -190,33 +198,43 @@ export default function SideChatSurface({
   return useMemo(
     () => (
       <ChatContext.Provider value={chat}>
-        <TargetContext.Provider value={readiness}>
-          <ChatFormProvider {...methods}>
-            <ComposerRestoreProvider>
-              <AddedChatContext.Provider value={alone}>
-                <DragDropWrapper className="min-h-0 flex-1 flex-col">
-                  {children}
-                  <div ref={form} className="shrink-0">
-                    <ChatForm
-                      index={index}
-                      routePending={!ready}
-                      isLandingPage={false}
-                      enterToSend={enterToSend}
-                      autoSendText={autoSendText}
-                      speechSettingsInitialized={speechSettingsInitialized}
-                      footerBelow={clearsFooter}
-                      centerFormOnLanding={false}
-                    />
-                  </div>
-                </DragDropWrapper>
-              </AddedChatContext.Provider>
-            </ComposerRestoreProvider>
-          </ChatFormProvider>
-        </TargetContext.Provider>
+        <ApprovalProvider pendingAction={pending}>
+          <TargetContext.Provider value={readiness}>
+            <ChatFormProvider {...methods}>
+              <ComposerRestoreProvider>
+                <AddedChatContext.Provider value={alone}>
+                  <DragDropWrapper className="min-h-0 flex-1 flex-col">
+                    {children}
+                    <div ref={form} className="shrink-0">
+                      {ready &&
+                        chat.conversation?.gardenHelp &&
+                        !chat.latestMessageId &&
+                        !chat.isSubmitting &&
+                        !chat.getMessages()?.length && (
+                          <HelpStarters focus={() => methods.setFocus('text')} />
+                        )}
+                      <ChatForm
+                        index={index}
+                        routePending={!ready}
+                        isLandingPage={false}
+                        enterToSend={enterToSend}
+                        autoSendText={autoSendText}
+                        speechSettingsInitialized={speechSettingsInitialized}
+                        footerBelow={clearsFooter}
+                        centerFormOnLanding={false}
+                      />
+                    </div>
+                  </DragDropWrapper>
+                </AddedChatContext.Provider>
+              </ComposerRestoreProvider>
+            </ChatFormProvider>
+          </TargetContext.Provider>
+        </ApprovalProvider>
       </ChatContext.Provider>
     ),
     [
       chat,
+      pending,
       index,
       ready,
       methods,

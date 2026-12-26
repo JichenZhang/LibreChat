@@ -271,6 +271,11 @@ export function useTurns(
       code: codeDecision.code,
     });
     const { submission, currentMsg, initialResponse, fileEffects } = turn;
+    const helpId = submission.conversation?.conversationId;
+    if (helpId && !replaysTurn && services.readHelpSource) {
+      const source = services.readHelpSource(helpId);
+      if (source) submission.gardenHelpSource = source;
+    }
     if (fileEffects?.canceledUploadIds?.length && exceedsInlinePasteLimit(submission)) {
       services.notifyPasteTooLarge?.();
       return false;

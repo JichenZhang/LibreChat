@@ -72,6 +72,8 @@ describe('Garden Help fixed native approval (R2; existing SDK ToolNode/MemorySav
     let retained: HelpApprovedExport | undefined;
     let branchReads = 0;
     const db: HelpChatMethods = {
+      ownsHelpWork: jest.fn(async () => true),
+      retainHelpPage: jest.fn(async () => true),
       readHelpTurnContext: jest.fn(async () => ({
         context: {
           label: 'selected branch',
@@ -394,6 +396,113 @@ describe('Garden Help fixed native approval (R2; existing SDK ToolNode/MemorySav
       (f.payload.action_requests[0].arguments as unknown as HelpApprovedExport).package_json,
     );
     expect(f.db.releaseHelpExport).not.toHaveBeenCalled();
+  });
+  // Regression: ISSUE-001 — opening another work chat must not resume a global Help.
+  // Found by /qa on 2026-12-26. Report: .gstack/qa-reports/run-20261226T033015Z/qa-report-garden-help-2026-12-26.md
+  test('one private Help per owned work chat without capturing text on open', async () => {
+    const f = await fixture();
+    const app = express();
+    const a = 'b213fe6d-7160-4f8b-9ebd-459b19364038';
+    const b = 'b213fe6d-7160-4f8b-9ebd-459b19364039';
+    jest.mocked(f.db.readHelpSources).mockClear();
+    const chats = new Set<string>();
+    const db = {
+      ...f.db,
+      ownsHelpWork: async (owner: string, id: string) =>
+        owner === f.req.user!.id && [a, b].includes(id),
+      readHelpChat: async (_user: string, id: string) => (chats.has(id) ? {} : null),
+      ensureHelpChat: async (_user: string, id: string) => {
+        if (chats.has(id)) return false;
+        chats.add(id);
+        return true;
+      },
+    };
+    app.use((req, _res, next) => {
+      Object.assign(req, {
+        user: f.req.user,
+        config: { ...f.req.config, modelSpecs: { list: [{ name: 'garden-help', preset: {} }] } },
+      });
+      next();
+    }, createGardenHelpRouter(db));
+    const open = (work: string) => request(app).get('/session').query({ work });
+    const first = await open(a).expect(200);
+    const second = await open(b).expect(200);
+    expect(second.body.conversationId).not.toBe(first.body.conversationId);
+    expect((await open(a)).body.conversationId).toBe(first.body.conversationId);
+    expect(first.body.context).toBeNull();
+    expect(f.db.readHelpSources).not.toHaveBeenCalled();
+    await open('b213fe6d-7160-4f8b-9ebd-459b19364040').expect(404);
+    await open(a).query({ thread: b }).expect(400);
+    expect(chats.size).toBe(2);
+  });
+  test('a new question with no work position cannot silently inherit a previous selection', async () => {
+    const f = await fixture();
+    f.db.readHelpTurnContext = jest.fn(async (_user, _chat, ids) =>
+      ids.includes('user-choice')
+        ? {
+            context: { label: 'STALE CONTEXT', captured_at: 'before', evidence: [] },
+            status: 'captured' as const,
+          }
+        : null,
+    );
+    const runtime = await createGardenHelpRuntime(f.req, f.db, 'fresh-message');
+    expect(runtime?.instructions).not.toContain('STALE CONTEXT');
+  });
+  test('new sends follow the latest work branch and a follow-up can recover the exact earlier version', async () => {
+    const f = await fixture();
+    const work = 'b213fe6d-7160-4f8b-9ebd-459b19364038';
+    const older = { messageId: 'old', text: 'earlier error', truncated: false };
+    const latest = { ...f.row, parentMessageId: 'old', text: 'latest error' };
+    Object.assign(f.req.body, {
+      gardenHelpSource: { kind: 'chat', conversationId: work, messageIds: [latest.messageId] },
+    });
+    f.db.readHelpChat = async () => ({ gardenHelpWorkId: work });
+    f.db.readHelpTurnContext = async () => null;
+    f.db.readHelpBranchIds = async (_user, chat, leaf) =>
+      chat === work ? [leaf] : [leaf, 'user-choice'];
+    f.db.readHelpSources = async (_user, chat, ids) =>
+      chat === work ? [latest, older].filter((row) => ids.includes(row.messageId)) : [];
+    const current = (await createGardenHelpRuntime(f.req, f.db))!;
+    expect(current.instructions).toContain('latest error');
+    expect(current.instructions).not.toContain('earlier error');
+    const read = current.tools.find((t) => t.name === 'help_read_earlier')!;
+    const page = JSON.parse(String(await read.invoke({})));
+    expect(page.evidence[0].text).toBe('earlier error');
+    expect(JSON.parse(String(await read.invoke({})))).toEqual({ end: true });
+    const bound = jest.mocked(f.db.bindHelpTurnContext).mock.calls[0][3];
+    const saved = jest.mocked(f.db.retainHelpPage).mock.calls[0][3];
+    older.text = 'edited after inspection';
+    f.db.readHelpTurnContext = async (_u, _c, ids) =>
+      ids.includes('user-choice') ? { ...bound, earlier: saved } : null;
+    Object.assign(f.req.body, { gardenHelpSource: undefined });
+    const next = (await createGardenHelpRuntime(f.req, f.db, 'follow-up'))!;
+    expect(next.instructions).toContain('context status: unavailable');
+    expect(next.instructions).not.toContain('latest error');
+    const history = next.tools.find((t) => t.name === 'help_read_earlier')!;
+    const prior = JSON.parse(String(await history.invoke({ question_id: 'user-choice' })));
+    expect(prior.evidence[1]).toEqual(page.evidence[0]);
+    expect(String(await history.invoke({ question_id: 'other-branch' }))).toContain(
+      'SOURCE_UNAVAILABLE',
+    );
+    f.db.ownsHelpWork = async () => false;
+    expect(String(await history.invoke({ question_id: 'user-choice' }))).toContain(
+      'SOURCE_UNAVAILABLE',
+    );
+  });
+  test('a different work ID cannot be injected into a scoped Help turn', async () => {
+    const f = await fixture();
+    f.db.readHelpChat = async () => ({ gardenHelpWorkId: 'b213fe6d-7160-4f8b-9ebd-459b19364039' });
+    f.db.readHelpTurnContext = async () => null;
+    Object.assign(f.req.body, {
+      gardenHelpSource: {
+        kind: 'chat',
+        conversationId: 'b213fe6d-7160-4f8b-9ebd-459b19364038',
+        messageIds: [f.row.messageId],
+      },
+    });
+    const run = await createGardenHelpRuntime(f.req, f.db);
+    expect(run?.instructions).toContain('context status: unavailable');
+    expect(run?.instructions).not.toContain(f.row.text);
   });
   test('a continuation uses its own tab message binding instead of another tab or old global context', async () => {
     const f = await fixture();

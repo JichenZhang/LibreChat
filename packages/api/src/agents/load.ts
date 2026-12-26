@@ -32,8 +32,8 @@ import { resolveMCPClientCapabilityProfile } from '~/mcp/capabilities';
 import { getLookupConcurrency } from '~/utils/concurrency';
 import { takeAuthorizedPrimaryAgent } from './authorized';
 import { getCustomEndpointConfig } from '~/app/config';
+import { ownHelpConversationId } from '~/help/runtime';
 import { mapWithConcurrency } from '~/utils/promise';
-import { helpConversationId } from '~/help/runtime';
 
 const { mcp_all, mcp_delimiter } = Constants;
 type ModelParametersWithPromptPrefix = AgentModelParameters & { promptPrefix?: string | null };
@@ -89,7 +89,7 @@ export async function loadEphemeralAgent(
   const isHelpChat =
     req.config?.gardenHelp != null &&
     req.user?.id != null &&
-    req.body?.conversationId === helpConversationId(req.user.id);
+    ownHelpConversationId(req.user.id, req.body?.conversationId);
   const requestAgent = isHelpChat ? undefined : req.body?.ephemeralAgent;
   /** A spec that gives the user no control over its tools makes what it
    *  configures unconditional, so a request toggle against one is dropped. */
@@ -242,7 +242,7 @@ export async function loadAgent(
   if (
     req?.config?.gardenHelp &&
     req.user?.id &&
-    req.body?.conversationId === helpConversationId(req.user.id)
+    ownHelpConversationId(req.user.id, req.body?.conversationId)
   ) {
     const helpSpec = req.config.modelSpecs?.list?.find(
       (item) => item.name === req.config?.gardenHelp?.preset,

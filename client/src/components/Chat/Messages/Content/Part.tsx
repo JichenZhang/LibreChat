@@ -1,4 +1,5 @@
 import { memo } from 'react';
+import { useMessageContext } from '@librechat/chat/react';
 import { clickHouseToolInfo } from '@librechat/chat/clickhouse';
 import { Part as ChatPart, extendPartRenderers } from '@librechat/chat/components';
 import type { StoredContentPart, TAttachment } from 'librechat-data-provider';
@@ -20,12 +21,15 @@ setAppApprovalHooks({
 
 /** The chat package's renderers: this app draws every part with them, and the tools of a ClickHouse
  *  server with the package's card for them. */
+function HelpReceipt({ output }: { output?: string }) {
+  const { conversationId } = useMessageContext();
+  return <HelpReceiptView conversationId={conversationId} output={output} />;
+}
+
 export const renderers: PartRenderers = extendPartRenderers({
   matchToolInfo: clickHouseToolInfo(),
   tools: {
-    help_submit_feedback: ({ toolCall }) => (
-      <HelpReceiptView output={toolCall.output ?? undefined} />
-    ),
+    help_submit_feedback: ({ toolCall }) => <HelpReceipt output={toolCall.output ?? undefined} />,
   },
 });
 

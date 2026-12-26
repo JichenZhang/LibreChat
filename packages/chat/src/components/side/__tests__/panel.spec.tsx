@@ -194,6 +194,7 @@ function HostSurface({
 
 function setup({
   chat = { conversation },
+  openSeparate,
   stored = [user, reply('response-1', 'It shipped.')],
   loadMessages = jest.fn(async () => stored),
   canSubmit = () => true,
@@ -203,6 +204,7 @@ function setup({
   steers = false,
 }: {
   chat?: SideChat;
+  openSeparate?: SideChatHost['openSeparate'];
   stored?: TMessage[];
   loadMessages?: jest.Mock<Promise<TMessage[]>>;
   canSubmit?: () => boolean;
@@ -238,6 +240,7 @@ function setup({
   };
   const openConversation = jest.fn();
   const sideChatHost: SideChatHost = {
+    openSeparate,
     useChat: ({ conversationId: id, endpoint }, options) =>
       useFollowChat({
         id: id ?? '',
@@ -945,6 +948,22 @@ describe('SideChatPanel', () => {
     expect(onClose).toHaveBeenCalledTimes(2);
   });
 
+  it('keeps Help and the draft on a blocked popup and closes only after the new tab opens', async () => {
+    const openSeparate = jest.fn().mockReturnValueOnce(false).mockReturnValueOnce(true);
+    const help = { ...conversation, gardenHelp: true };
+    const { openConversation, onClose } = setup({ chat: { conversation: help }, openSeparate });
+    await waitFor(() => expect(rows()).toHaveLength(2));
+    fireEvent.change(field(), { target: { value: 'Local draft' } });
+    const expand = screen.getByRole('button', { name: 'Expand in a new tab' });
+    fireEvent.click(expand);
+    expect(screen.getByRole('alert')).toBeVisible();
+    expect(field()).toHaveValue('Local draft');
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.click(expand);
+    expect(openSeparate).toHaveBeenLastCalledWith(help, 'Local draft');
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(openConversation).not.toHaveBeenCalled();
+  });
   it('takes the unsent words along when the conversation moves to the main chat', async () => {
     const { openConversation, handOffComposerText } = setup();
     await waitFor(() => expect(rows()).toHaveLength(2));

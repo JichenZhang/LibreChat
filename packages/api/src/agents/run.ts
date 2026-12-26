@@ -4274,6 +4274,7 @@ export async function createRun({
         Constants.BASH_TOOL,
         ASK_USER_QUESTION_TOOL_NAME,
         'help_submit_feedback',
+        'help_read_earlier',
         ...ARTIFACT_WRITE_TOOL_NAMES,
         /** It asks the person's client, which a speculative call must not. */
         INSPECT_ARTIFACT,

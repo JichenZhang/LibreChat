@@ -73,6 +73,8 @@ export type TurnLogger = {
  * and logging. Getters are read when a turn is sent, so they see the app's current state.
  */
 export type TurnServices = {
+  /** Resolve the work position while accepting a new message, before either transport starts. */
+  readHelpSource?: (helpId: string) => TSubmission['gardenHelpSource'];
   logger: TurnLogger;
   isTemporary: boolean;
   user?: TUser;

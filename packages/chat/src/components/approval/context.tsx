@@ -172,11 +172,10 @@ export default function ApprovalProvider({
   children: ReactNode;
   pendingAction?: Pick<Agents.PendingAction, 'actionId' | 'payload'> | null;
 }): ReactNode {
-  /** Content slices keep their historical local provider so exported/read-only
-   *  renderers remain self-contained. Inside a live chat, reuse the provider
-   *  spanning messages and composer instead of shadowing its decisions. */
+  // Content slices inherit the surrounding chat. A composer supplies its own
+  // pending action (or null), even when a side pane lives inside another chat.
   const parent = useContext(ApprovalContext);
-  if (parent != null) {
+  if (parent != null && pendingAction === undefined) {
     return <>{children}</>;
   }
   return <ApprovalStateProvider pendingAction={pendingAction}>{children}</ApprovalStateProvider>;

@@ -277,6 +277,7 @@ export interface PlaygroundPublication {
 // @ts-ignore
 export interface IConversation extends Document {
   gardenHelp?: boolean;
+  gardenHelpWorkId?: string;
   gardenHelpContext?: import('librechat-data-provider').HelpContext;
   gardenHelpExports?: import('librechat-data-provider').HelpApprovedExport[];
   sessionStarted?: boolean;

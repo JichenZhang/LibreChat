@@ -1,45 +1,30 @@
 import React from 'react';
 import { render, screen } from '@testing-library/react';
 import type { TMessage } from 'librechat-data-provider';
-import {
-  stageHelpEntry,
-  pendingHelpEntry,
-  consumeHelpEntry,
-  receiveHelpEntry,
-  helpContextMessageId,
-} from './entry';
+import { registerHelpOrigin, readHelpSource, openHelpTab, takeHelpDraft } from './entry';
 import HelpSource, { currentWorkSource } from './Source';
 
 jest.mock('~/hooks', () => ({ useLocalize: () => (key: string) => key }));
-let posted: { entryId: string; previousMessageId?: string; messageId?: string };
-beforeEach(() => {
-  Object.defineProperty(global, 'BroadcastChannel', {
-    configurable: true,
-    value: class {
-      postMessage(value: typeof posted) {
-        posted = value;
-      }
-
-      close() {}
-    },
-  });
-});
-afterEach(() => sessionStorage.clear());
 const selected = { kind: 'chat' as const, conversationId: 'work-A', messageIds: ['one'] };
-test('opening only stages a tab-local descriptor; first send consumes it and continuation does not recapture', () => {
-  stageHelpEntry('alice', selected);
-  expect(pendingHelpEntry('alice')).toEqual(selected);
-  consumeHelpEntry('alice');
-  stageHelpEntry('alice', selected);
-  expect(pendingHelpEntry('alice')).toBeUndefined();
-  stageHelpEntry('alice', { ...selected, conversationId: 'work-B' });
-  expect(pendingHelpEntry('alice')?.kind).toBe('chat');
-  expect(pendingHelpEntry('bob')).toBeUndefined();
+test('opening reads nothing and each send sees the live branch for that actor and Help only', () => {
+  const read = jest.fn(() => selected);
+  const close = registerHelpOrigin('alice', 'help-A', read);
+  expect(read).not.toHaveBeenCalled();
+  expect(readHelpSource('bob', 'help-A', false)).toBeUndefined();
+  expect(readHelpSource('alice', 'help-B', false)).toBeUndefined();
+  expect(readHelpSource('alice', 'help-A', false)).toEqual(selected);
+  read.mockReturnValue({ ...selected, messageIds: ['latest'] });
+  expect(readHelpSource('alice', 'help-A', false)).toMatchObject({ messageIds: ['latest'] });
+  close();
+  expect(readHelpSource('alice', 'help-A', false)).toBeUndefined();
 });
-test('same-page draft reopening retains origin; different semantic settings entry replaces descriptor only', () => {
-  stageHelpEntry('alice', selected);
-  stageHelpEntry('alice', { kind: 'settings', tab: 'account' });
-  expect(pendingHelpEntry('alice')).toEqual({ kind: 'settings', tab: 'account' });
+test('settings remain separate from work and closing an older reader cannot clear the new one', () => {
+  const old = registerHelpOrigin('alice', 'help-A', () => selected);
+  const clear = registerHelpOrigin('alice', 'help-B', () => ({ kind: 'settings', tab: 'account' }));
+  old();
+  expect(readHelpSource('alice', 'help-A', false)).toBeUndefined();
+  expect(readHelpSource('alice', 'help-B', false)).toEqual({ kind: 'settings', tab: 'account' });
+  clear();
 });
 test('selection follows the visible bounded branch and excludes attachments unless explicitly selected', () => {
   const messages = [
@@ -94,26 +79,30 @@ test('capture failure is truthful and never displays a previous source', () => {
   expect(screen.getByText(/com_ui_help_source_error/)).toBeVisible();
 });
 
-test('expanded consumption synchronizes both ways, rejects a different entry/account and never revives a newer anchor', () => {
-  stageHelpEntry('alice', selected);
-  const origin = sessionStorage.getItem('garden-help-entry-v2:alice')!;
-  consumeHelpEntry('alice', 'expanded-first');
-  const expanded = sessionStorage.getItem('garden-help-entry-v2:alice')!;
-  const firstEvent = posted;
-  sessionStorage.setItem('garden-help-entry-v2:alice', origin);
-  receiveHelpEntry('bob', firstEvent);
-  expect(helpContextMessageId('bob')).toBeUndefined();
-  receiveHelpEntry('alice', firstEvent);
-  expect(pendingHelpEntry('alice')).toBeUndefined();
-  expect(helpContextMessageId('alice')).toBe('expanded-first');
-  consumeHelpEntry('alice', 'origin-second');
-  const secondEvent = posted;
-  sessionStorage.setItem('garden-help-entry-v2:alice', expanded);
-  receiveHelpEntry('alice', secondEvent);
-  receiveHelpEntry('alice', firstEvent);
-  expect(helpContextMessageId('alice')).toBe('origin-second');
-  stageHelpEntry('alice', { kind: 'settings', tab: 'account' });
-  receiveHelpEntry('alice', secondEvent);
-  expect(pendingHelpEntry('alice')).toEqual({ kind: 'settings', tab: 'account' });
-  expect(helpContextMessageId('alice')).toBeUndefined();
+test('expansion uses only the live opener and hands the draft to its destination once', () => {
+  const original = window.opener;
+  const open = jest.spyOn(window, 'open').mockReturnValueOnce(null).mockReturnValueOnce(window);
+  const focus = jest.spyOn(window, 'focus').mockImplementation(() => {});
+  const clear = registerHelpOrigin('alice', 'help-A', () => selected);
+  try {
+    window.opener = window;
+    const chat = { conversationId: 'help-A', gardenHelp: true };
+    expect(openHelpTab({ ...chat, gardenHelp: false }, '')).toBeUndefined();
+    expect(openHelpTab(chat, 'keep')).toBe(false);
+    expect(openHelpTab(chat, 'handoff')).toBe(true);
+    expect(focus).toHaveBeenCalledTimes(1);
+    expect(takeHelpDraft('other')).toBeUndefined();
+    expect(takeHelpDraft('help-A')).toBe('handoff');
+    expect(takeHelpDraft('help-A')).toBeUndefined();
+    expect(readHelpSource('alice', 'help-A', true)).toEqual(selected);
+    clear();
+    expect(readHelpSource('alice', 'help-A', true)).toBeUndefined();
+    window.opener = null;
+    expect(readHelpSource('alice', 'help-A', true)).toBeUndefined();
+  } finally {
+    clear();
+    window.opener = original;
+    open.mockRestore();
+    focus.mockRestore();
+  }
 });

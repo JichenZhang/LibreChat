@@ -62,3 +62,60 @@ test('message-bound context survives native metadata-only re-save, cannot be rep
     help.bindHelpTurnContext('other-user', conversationId, messageId, context),
   ).rejects.toThrow('UNAUTHENTICATED');
 });
+
+test('concurrent opens preserve one private conversation per work chat, without reading its contents', async () => {
+  const user = new mongoose.Types.ObjectId().toHexString();
+  const other = new mongoose.Types.ObjectId().toHexString();
+  const work = randomUUID(),
+    first = randomUUID(),
+    second = randomUUID();
+  await mongoose.models.Conversation.init();
+  await mongoose.models.Conversation.create({
+    user,
+    conversationId: work,
+    endpoint: 'custom',
+    title: 'Synthetic',
+  });
+  expect(await help.ownsHelpWork(user, work)).toBe(true);
+  expect(await help.ownsHelpWork(other, work)).toBe(false);
+  const opened = await Promise.all(
+    Array.from({ length: 5 }, () =>
+      help.ensureHelpChat(user, first, { endpoint: 'custom', gardenHelpWorkId: work }),
+    ),
+  );
+  expect(opened.filter(Boolean)).toHaveLength(1);
+  expect(
+    await help.ensureHelpChat(user, second, { endpoint: 'custom', gardenHelpWorkId: randomUUID() }),
+  ).toBe(true);
+  expect(await help.readHelpChat(user, first)).toMatchObject({ gardenHelpWorkId: work });
+  expect(await help.readHelpChat(other, first)).toBeNull();
+  expect(await help.ownsHelpWork(user, first)).toBe(false);
+  expect(
+    await mongoose.models.Conversation.findOne({ user, conversationId: first }).lean(),
+  ).not.toHaveProperty('gardenHelpWorkId');
+});
+test('a later branch follows links beyond 1000 siblings even if the parent write arrived late', async () => {
+  const user = new mongoose.Types.ObjectId().toHexString(),
+    conversationId = randomUUID();
+  const root = randomUUID(),
+    parent = randomUUID(),
+    leaf = randomUUID();
+  const row = (messageId: string, parentMessageId?: string) => ({
+    user,
+    conversationId,
+    messageId,
+    parentMessageId,
+    text: 'Synthetic',
+  });
+  await mongoose.models.Message.insertMany([
+    row(root),
+    ...Array.from({ length: 1001 }, () => row(randomUUID(), root)),
+    row(leaf, parent),
+    row(parent, root),
+  ]);
+  expect(await help.readHelpBranchIds(user, conversationId, leaf, 2)).toEqual([leaf, parent]);
+  expect(await help.readHelpBranchIds(user, conversationId, leaf)).toEqual([leaf, parent, root]);
+  expect(
+    await help.readHelpBranchIds(new mongoose.Types.ObjectId().toHexString(), conversationId, leaf),
+  ).toEqual([]);
+});

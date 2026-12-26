@@ -1,4 +1,4 @@
-import { memo, useRef, useEffect, useCallback } from 'react';
+import { memo, useState, useRef, useEffect, useCallback } from 'react';
 import { ArrowUpRight, X } from 'lucide-react';
 import { useAtom, useStore, useSetAtom, useAtomValue } from 'jotai';
 import { cn, Button, Composer, useLocalize, useFocusTrap } from '@librechat/client';
@@ -196,10 +196,12 @@ function SideChatComposer({
  */
 const PanelHeader = memo(function PanelHeader({
   title,
+  separate,
   onOpenAsMain,
   onClose,
 }: {
   title: string;
+  separate?: boolean;
   onOpenAsMain: () => void;
   onClose: () => void;
 }): ReactElement {
@@ -214,8 +216,8 @@ const PanelHeader = memo(function PanelHeader({
         variant="ghost"
         size="icon"
         onClick={onOpenAsMain}
-        aria-label={localize('com_ui_side_chat_open_main')}
-        title={localize('com_ui_side_chat_open_main')}
+        aria-label={localize(separate ? 'com_ui_help_expand_hint' : 'com_ui_side_chat_open_main')}
+        title={localize(separate ? 'com_ui_help_expand_hint' : 'com_ui_side_chat_open_main')}
         className="h-8 w-8 shrink-0"
       >
         <ArrowUpRight className="size-[1.0625rem]" aria-hidden="true" />
@@ -461,10 +463,22 @@ export default function SideChatPanel({
     return () => document.removeEventListener('keydown', handleKeyDown);
   }, [isSheet, onClose]);
 
-  const title = pane.conversation?.title ?? opened.title ?? localize('com_ui_new_chat');
+  const [blocked, setBlocked] = useState(false);
+  const title = opened.gardenHelp
+    ? localize('com_ui_help_title')
+    : (pane.conversation?.title ?? opened.title ?? localize('com_ui_new_chat'));
   const openAsMain = useCallback(() => {
     /** Words not sent yet go with the conversation, to the composer it opens under. */
     const draft = store.get(sideChatDraftFamily(conversationId));
+    const separate = host.openSeparate?.(opened, draft);
+    if (separate !== undefined) {
+      setBlocked(!separate);
+      if (separate) {
+        takeDraft(draft);
+        onClose();
+      }
+      return;
+    }
     if (draft.trim() !== '') {
       handOffComposerText(conversationId, draft);
       takeDraft(draft);
@@ -475,6 +489,7 @@ export default function SideChatPanel({
     store,
     conversationId,
     handOffComposerText,
+    host,
     onClose,
     openConversation,
     opened,
@@ -547,7 +562,17 @@ export default function SideChatPanel({
       data-chat-pane={SIDE_CHAT_PANE}
       className="bg-surface-primary-alt text-text-primary relative flex h-full w-full flex-col overflow-hidden"
     >
-      <PanelHeader title={title} onOpenAsMain={pressOpenAsMain} onClose={pressClose} />
+      <PanelHeader
+        separate={opened.gardenHelp === true}
+        title={title}
+        onOpenAsMain={pressOpenAsMain}
+        onClose={pressClose}
+      />
+      {blocked && (
+        <p role="alert" className="mt-14 px-4 text-sm">
+          {localize('com_ui_help_popup_blocked')}
+        </p>
+      )}
       {/* The gutter a list beside a chat needs; see `FollowedChildThread`. A size container, as
           main chat's column is: a composer caps its width against the panel, not the window. */}
       <div className="@container flex min-h-0 flex-1 flex-col sm:px-2">{body}</div>

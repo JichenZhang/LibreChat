@@ -38,9 +38,11 @@ export function currentWorkSource(
 export default function HelpSource({ messages }: { messages: TMessage[] | null }) {
   const localize = useLocalize();
   return (
-    <div className="px-3 text-sm text-text-secondary">
+    <div className="text-text-secondary px-3 text-sm">
       {(messages ?? [])
-        .filter((message) => message.isCreatedByUser && message.metadata?.gardenHelpContext != null)
+        .filter((message) => message.isCreatedByUser)
+        .slice(-1)
+        .filter((message) => message.metadata?.gardenHelpContext != null)
         .map((message) => {
           const binding = message.metadata!.gardenHelpContext as HelpTurnContext;
           if (binding.status === 'none') return null;
@@ -59,7 +61,7 @@ export default function HelpSource({ messages }: { messages: TMessage[] | null }
                   <p>{binding.context.label}</p>
                   <p>{binding.context.captured_at}</p>
                   {binding.context.evidence.map((item) => (
-                    <pre key={item.source.id} className="whitespace-pre-wrap break-words font-sans">
+                    <pre key={item.source.id} className="font-sans break-words whitespace-pre-wrap">
                       {item.text ?? item.name}
                     </pre>
                   ))}

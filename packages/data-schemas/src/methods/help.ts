@@ -1,9 +1,4 @@
-import type {
-  HelpApprovedExport,
-  HelpContext,
-  HelpTurnContext,
-  HelpEvidence,
-} from 'librechat-data-provider';
+import type { HelpApprovedExport, HelpContext, HelpTurnContext } from 'librechat-data-provider';
 import type { Model } from 'mongoose';
 import type { IConversation, IMongoFile } from '~/types';
 
@@ -17,12 +12,6 @@ export interface HelpSourceMessage {
 }
 export interface HelpChatMethods {
   ownsHelpWork(user: string, conversationId: string): Promise<boolean>;
-  retainHelpPage(
-    user: string,
-    conversationId: string,
-    messageId: string,
-    evidence: HelpEvidence[],
-  ): Promise<boolean>;
   readHelpTurnContext(
     user: string,
     conversationId: string,
@@ -79,25 +68,17 @@ export interface HelpChatMethods {
   ): Promise<string[]>;
 }
 
+// Work messages and attachments live in their own chat. Frozen documents keep their edition.
+function storedContext(context: HelpContext): HelpContext {
+  return context.selection?.kind === 'chat' ? { ...context, evidence: [] } : context;
+}
+
 /** Private context/approval state lives on its native chat and is deleted with that chat. */
 export function createHelpChatMethods(mongoose: typeof import('mongoose')): HelpChatMethods {
   const conversations = () => mongoose.models.Conversation as Model<IConversation>;
   return {
     async ownsHelpWork(user, conversationId) {
       return !!(await conversations().exists({ user, conversationId, gardenHelp: { $ne: true } }));
-    },
-    async retainHelpPage(user, conversationId, messageId, evidence) {
-      const result = await mongoose.models.Message.updateOne(
-        {
-          user,
-          conversationId,
-          messageId,
-          'metadata.gardenHelpContext.context.selection.kind': 'chat',
-        },
-        { $push: { 'metadata.gardenHelpContext.earlier': { $each: evidence } } },
-        { timestamps: false },
-      );
-      return result.matchedCount === 1;
     },
     async readHelpTurnContext(user, conversationId, messageId, fallback) {
       const lookup = (key: string) =>
@@ -107,7 +88,9 @@ export function createHelpChatMethods(mongoose: typeof import('mongoose')): Help
           [key]: messageId,
           'metadata.gardenHelpContext': { $exists: true },
         })
-          .select('metadata.gardenHelpContext')
+          .select(
+            'metadata.gardenHelpContext.context metadata.gardenHelpContext.status metadata.gardenHelpContext.origin_message_id metadata.gardenHelpContext.radarUnavailable',
+          )
           .lean<{ metadata: { gardenHelpContext: HelpTurnContext } }>();
       const row =
         (await lookup('messageId')) ??
@@ -125,7 +108,11 @@ export function createHelpChatMethods(mongoose: typeof import('mongoose')): Help
         await mongoose.models.Message.updateOne(
           { user, conversationId, messageId, 'metadata.gardenHelpContext': { $exists: false } },
           {
-            $set: { 'metadata.gardenHelpContext': value },
+            $set: {
+              'metadata.gardenHelpContext': value.context
+                ? { ...value, context: storedContext(value.context) }
+                : value,
+            },
             $setOnInsert: { user, conversationId, messageId, isCreatedByUser: true },
           },
           { upsert: true },
@@ -235,7 +222,9 @@ export function createHelpChatMethods(mongoose: typeof import('mongoose')): Help
     async replaceHelpContext(user, conversationId, context) {
       const result = await conversations().updateOne(
         { user, conversationId, gardenHelp: true },
-        context ? { $set: { gardenHelpContext: context } } : { $unset: { gardenHelpContext: 1 } },
+        context
+          ? { $set: { gardenHelpContext: storedContext(context) } }
+          : { $unset: { gardenHelpContext: 1 } },
       );
       return result.matchedCount === 1;
     },

@@ -82,11 +82,13 @@ test('send binds current branch; reading another entry cannot mutate it; native 
       .findOne({ user: String(user!._id), text: 'E2E_REPLY:H1_FIRST_HELP' });
     expect(first?.metadata?.gardenHelpContext?.context?.selection?.conversationId).toBe(workId);
     const captured = first!.metadata.gardenHelpContext;
-    expect(
-      captured.context.evidence.some((item: { text: string }) =>
-        item.text.includes('H1_CURRENT_WORK'),
-      ),
-    ).toBe(true);
+    expect(captured.context.evidence).toEqual([]);
+    const workMessage = await db.collection('messages').findOne({
+      conversationId: workId,
+      user: String(user!._id),
+      text: 'E2E_REPLY:H1_CURRENT_WORK',
+    });
+    expect(captured.context.selection.messageIds).toContain(workMessage!.messageId);
     const other = await page.context().newPage();
     await other.goto('/c/new');
     await sendMessageAndWaitForCompletion(other, 'E2E_REPLY:H1_OTHER_WORK');
@@ -121,7 +123,9 @@ test('send binds current branch; reading another entry cannot mutate it; native 
     await expect(frame).toHaveAttribute('data-side-chat', first!.conversationId);
     const choice =
       'P2，E2E_GARDEN_HELP_SUBMIT H1_TIMESTAMP_AND_DELETE E2E_HELP_EVIDENCE=' +
-      captured.context.evidence[0].source.id +
+      workId +
+      '/' +
+      workMessage!.messageId +
       ',' +
       first!.conversationId +
       '/' +
@@ -137,8 +141,18 @@ test('send binds current branch; reading another entry cannot mutate it; native 
     const origin = paused!.metadata.gardenHelpContext;
     expect(origin.status).toBe('captured');
     expect(origin.context.selection.conversationId).toBe(workId);
-    expect(JSON.stringify(origin.context.evidence)).toContain('H1_FRESH_ERROR');
-    expect(JSON.stringify(origin.context.evidence)).not.toContain('H1_OTHER_WORK');
+    expect(origin.context.evidence).toEqual([]);
+    const fresh = await db.collection('messages').findOne({
+      conversationId: workId,
+      user: String(user!._id),
+      text: 'E2E_REPLY:H1_FRESH_ERROR',
+    });
+    expect(origin.context.selection.messageIds).toContain(fresh!.messageId);
+    expect(origin.context.selection.messageIds).toContain(workMessage!.messageId);
+    const preview = frame.locator('section[aria-label="Garden Help"]');
+    await preview.locator('summary').click();
+    await expect(preview.getByText('E2E_REPLY:H1_CURRENT_WORK', { exact: true })).toBeVisible();
+    await expect(preview.getByText(/H1_OTHER_WORK/)).toHaveCount(0);
     expect(paused!.updatedAt.getTime()).toBeGreaterThan(paused!.createdAt.getTime());
     // The real pause just re-saved the user message. No test patch replaces that write.
     await db.collection('messages').deleteMany({ user: String(user!._id), conversationId: workId });

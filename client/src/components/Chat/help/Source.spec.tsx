@@ -55,6 +55,19 @@ test('no old conversation-wide source wall; hints are historical messages with o
   const { rerender } = render(<HelpSource messages={messages} />);
   expect(screen.getByText('Settings · account')).not.toBeVisible();
   expect(screen.getByText(/Synthetic question/)).toBeVisible();
+  const previous = {
+    ...context,
+    selection: selected,
+    evidence: [{ text: 'deleted work', source: { id: 'one' } }],
+  };
+  const latest = {
+    ...messages[0],
+    messageId: 'b',
+    metadata: { gardenHelpContext: { context: previous, status: 'captured' } },
+  };
+  rerender(<HelpSource messages={[...messages, latest]} />);
+  expect(screen.queryByText('deleted work')).toBeNull();
+  expect(screen.queryByText(/Synthetic question/)).toBeNull();
   rerender(<HelpSource messages={[]} />);
   expect(screen.queryByText('Settings · account')).toBeNull();
 });

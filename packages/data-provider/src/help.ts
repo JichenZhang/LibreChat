@@ -39,8 +39,6 @@ export type HelpSourceSelection =
 export interface HelpTurnContext {
   radarUnavailable?: boolean;
   origin_message_id?: string;
-  /** Older pages the assistant actually consulted, separate from the initial selection. */
-  earlier?: HelpEvidence[];
   context: HelpContext | null;
   status: 'captured' | 'none' | 'unavailable';
 }

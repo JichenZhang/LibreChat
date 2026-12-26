@@ -52,6 +52,7 @@ describe('Garden Help fixed native approval (R2; existing SDK ToolNode/MemorySav
       messages?: HelpSourceMessage[];
       currentMessageId?: string;
       deferredBranch?: boolean;
+      beforePreview?: (db: HelpChatMethods, row: HelpSourceMessage) => void;
       input?: Record<string, unknown>;
     } = {},
   ) {
@@ -73,10 +74,16 @@ describe('Garden Help fixed native approval (R2; existing SDK ToolNode/MemorySav
     let branchReads = 0;
     const db: HelpChatMethods = {
       ownsHelpWork: jest.fn(async () => true),
-      retainHelpPage: jest.fn(async () => true),
       readHelpTurnContext: jest.fn(async () => ({
         context: {
           label: 'selected branch',
+          ...(options.beforePreview && {
+            selection: {
+              kind: 'chat' as const,
+              conversationId: sourceId,
+              messageIds: [row.messageId],
+            },
+          }),
           captured_at: new Date().toISOString(),
           evidence: [evidence],
         },
@@ -150,6 +157,7 @@ describe('Garden Help fixed native approval (R2; existing SDK ToolNode/MemorySav
       );
     });
     const runtime = (await createGardenHelpRuntime(req, db))!;
+    options.beforePreview?.(db, row);
     const saver = new MemorySaver();
     const graph = new StateGraph(MessagesAnnotation)
       .addNode(
@@ -448,7 +456,7 @@ describe('Garden Help fixed native approval (R2; existing SDK ToolNode/MemorySav
     const runtime = await createGardenHelpRuntime(f.req, f.db, 'fresh-message');
     expect(runtime?.instructions).not.toContain('STALE CONTEXT');
   });
-  test('new sends follow the latest work branch and a follow-up can recover the exact earlier version', async () => {
+  test('a follow-up starts at the old position but reads live text, never an archived page', async () => {
     const f = await fixture();
     const work = 'b213fe6d-7160-4f8b-9ebd-459b19364038';
     const older = { messageId: 'old', text: 'earlier error', truncated: false };
@@ -470,7 +478,7 @@ describe('Garden Help fixed native approval (R2; existing SDK ToolNode/MemorySav
     expect(page.evidence[0].text).toBe('earlier error');
     expect(JSON.parse(String(await read.invoke({})))).toEqual({ end: true });
     const bound = jest.mocked(f.db.bindHelpTurnContext).mock.calls[0][3];
-    const saved = jest.mocked(f.db.retainHelpPage).mock.calls[0][3];
+    const saved = [messageEvidence(work, older, new Date().toISOString())];
     older.text = 'edited after inspection';
     f.db.readHelpTurnContext = async (_u, _c, id) =>
       id === 'user-choice' ? { ...bound, earlier: saved } : null;
@@ -480,7 +488,10 @@ describe('Garden Help fixed native approval (R2; existing SDK ToolNode/MemorySav
     expect(next.instructions).not.toContain('latest error');
     const history = next.tools.find((t) => t.name === 'help_read_earlier')!;
     const prior = JSON.parse(String(await history.invoke({ question_id: 'user-choice' })));
-    expect(prior.evidence[1]).toEqual(page.evidence[0]);
+    expect(prior.evidence[0].text).toBe('latest error');
+    const live = JSON.parse(String(await history.invoke({})));
+    expect(live.evidence[0].text).toBe('edited after inspection');
+    expect(JSON.stringify(live)).not.toContain('earlier error');
     expect(String(await history.invoke({ question_id: 'other-branch' }))).toContain(
       'SOURCE_UNAVAILABLE',
     );
@@ -488,6 +499,49 @@ describe('Garden Help fixed native approval (R2; existing SDK ToolNode/MemorySav
     expect(String(await history.invoke({ question_id: 'user-choice' }))).toContain(
       'SOURCE_UNAVAILABLE',
     );
+    f.db.ownsHelpWork = async () => true;
+    f.db.readHelpSources = async () => [];
+    expect(String(await history.invoke({ question_id: 'user-choice' }))).toContain(
+      'SOURCE_UNAVAILABLE',
+    );
+  });
+  test('replaying an old question re-reads its own work position even if a legacy copy exists', async () => {
+    const f = await fixture();
+    const work = 'b213fe6d-7160-4f8b-9ebd-459b19364038';
+    const old = {
+      selection: { kind: 'chat' as const, conversationId: work, messageIds: [f.row.messageId] },
+      label: 'work',
+      captured_at: 'before',
+      evidence: [messageEvidence(work, f.row, 'before')],
+    };
+    f.db.readHelpChat = async () => ({ gardenHelpWorkId: work });
+    f.db.readHelpTurnContext = async () => ({ context: old, status: 'captured' });
+    f.row.text = 'current edit';
+    const edited = await createGardenHelpRuntime(f.req, f.db);
+    expect(edited?.instructions).toContain('current edit');
+    expect(edited?.instructions).not.toContain('PRIVATE ORIGINAL');
+    f.db.readHelpSources = async () => [];
+    const deleted = await createGardenHelpRuntime(f.req, f.db);
+    expect(deleted?.instructions).toContain('context status: unavailable');
+    expect(deleted?.instructions).not.toContain('PRIVATE ORIGINAL');
+  });
+  test('work text removed after reading cannot be quoted in a new preview', async () => {
+    const f = await fixture({
+      beforePreview: (db) => {
+        db.readHelpSources = async () => [];
+      },
+    });
+    expect(f.payload.action_requests).toHaveLength(0);
+    expect(f.requests).toEqual([]);
+    expect(String(f.snapshot.values.messages.at(-1)?.content)).toContain('SOURCE_UNAVAILABLE');
+  });
+  test('the preview uses the latest work text even if it changed after the initial read', async () => {
+    const f = await fixture({
+      beforePreview: (_db, row) => {
+        row.text = 'edited before preview';
+      },
+    });
+    expect(proposed(f).evidence[0].text).toBe('edited before preview');
   });
   test('a different work ID cannot be injected into a scoped Help turn', async () => {
     const f = await fixture();

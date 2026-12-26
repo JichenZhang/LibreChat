@@ -55,7 +55,6 @@ test('old Radar edition binds the current actor and goes through real HTTP appro
   const runtimes = new Map<string, Awaited<ReturnType<typeof createGardenHelpRuntime>>>();
   const db: HelpChatMethods = {
     ownsHelpWork: jest.fn(),
-    retainHelpPage: jest.fn(),
     ensureHelpChat: jest.fn(),
     readHelpChat: jest.fn(async () => ({ gardenHelpExports: approved ? [approved] : [] })),
     readHelpTurnContext: jest.fn(

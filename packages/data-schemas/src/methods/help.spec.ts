@@ -63,6 +63,38 @@ test('message-bound context survives native metadata-only re-save, cannot be rep
   ).rejects.toThrow('UNAUTHENTICATED');
 });
 
+test('work references keep only the position, never text or attachment bytes', async () => {
+  const user = new mongoose.Types.ObjectId().toHexString();
+  const conversationId = randomUUID(),
+    messageId = randomUUID(),
+    work = randomUUID();
+  await help.ensureHelpChat(user, conversationId, { endpoint: 'custom' });
+  const selection = { kind: 'chat' as const, conversationId: work, messageIds: [randomUUID()] };
+  const source = {
+    kind: 'librechat_message' as const,
+    id: work + '/' + selection.messageIds[0],
+    revision: 'v1',
+    retrieved_at: 'now',
+    range: 'all',
+  };
+  const context = {
+    selection,
+    captured_at: 'now',
+    label: 'work',
+    evidence: [
+      { kind: 'original_text' as const, text: 'private work', source },
+      { kind: 'attachment_content' as const, content_base64: 'YWJj', source },
+    ],
+  };
+  await help.bindHelpTurnContext(user, conversationId, messageId, { context, status: 'captured' });
+  const row = await mongoose.connection.collection('messages').findOne({ user, messageId });
+  expect(row?.metadata.gardenHelpContext.context.selection).toEqual(selection);
+  expect(row?.metadata.gardenHelpContext.context.evidence).toEqual([]);
+  expect(context.evidence).toHaveLength(2);
+  await help.replaceHelpContext(user, conversationId, context);
+  expect((await help.readHelpChat(user, conversationId))?.gardenHelpContext?.evidence).toEqual([]);
+});
+
 test('a legacy client ID cannot supply context for a different native turn', async () => {
   const user = new mongoose.Types.ObjectId().toHexString();
   const conversationId = randomUUID();

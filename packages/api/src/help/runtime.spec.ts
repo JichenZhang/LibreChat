@@ -27,11 +27,11 @@ import {
   helpResumeSources,
   sealHelpPackage,
 } from './runtime';
-import { captureHelpAttachments, verifyHelpAttachment } from './attachments';
+import { helpDocumentSource, readHelpKnowledge, readHelpResult } from './workspace';
 import { getResumeContentInspection } from '~/agents/hitl/inspection';
-import { helpDocumentSource, readHelpKnowledge } from './workspace';
 import { resolveToolApprovalResume } from '~/agents/hitl/resume';
 import { buildPendingAction } from '~/agents/hitl/policy';
+import { captureHelpAttachments } from './attachments';
 import { createGardenHelpRouter } from './routes';
 
 describe('Garden Help fixed native approval (R2; existing SDK ToolNode/MemorySaver fixture)', () => {
@@ -437,8 +437,8 @@ describe('Garden Help fixed native approval (R2; existing SDK ToolNode/MemorySav
   });
   test('a new question with no work position cannot silently inherit a previous selection', async () => {
     const f = await fixture();
-    f.db.readHelpTurnContext = jest.fn(async (_user, _chat, ids) =>
-      ids.includes('user-choice')
+    f.db.readHelpTurnContext = jest.fn(async (_user, _chat, id) =>
+      id === 'user-choice'
         ? {
             context: { label: 'STALE CONTEXT', captured_at: 'before', evidence: [] },
             status: 'captured' as const,
@@ -472,8 +472,8 @@ describe('Garden Help fixed native approval (R2; existing SDK ToolNode/MemorySav
     const bound = jest.mocked(f.db.bindHelpTurnContext).mock.calls[0][3];
     const saved = jest.mocked(f.db.retainHelpPage).mock.calls[0][3];
     older.text = 'edited after inspection';
-    f.db.readHelpTurnContext = async (_u, _c, ids) =>
-      ids.includes('user-choice') ? { ...bound, earlier: saved } : null;
+    f.db.readHelpTurnContext = async (_u, _c, id) =>
+      id === 'user-choice' ? { ...bound, earlier: saved } : null;
     Object.assign(f.req.body, { gardenHelpSource: undefined });
     const next = (await createGardenHelpRuntime(f.req, f.db, 'follow-up'))!;
     expect(next.instructions).toContain('context status: unavailable');
@@ -511,8 +511,8 @@ describe('Garden Help fixed native approval (R2; existing SDK ToolNode/MemorySav
       captured_at: new Date().toISOString(),
       evidence: [],
     };
-    f.db.readHelpTurnContext = jest.fn(async (_user, _chat, ids) =>
-      ids[0] === 'tab-A-message' ? { context, status: 'captured' as const } : null,
+    f.db.readHelpTurnContext = jest.fn(async (_user, _chat, id) =>
+      id === 'tab-A-message' ? { context, status: 'captured' as const } : null,
     );
     const runtime = await createGardenHelpRuntime(
       { ...f.req, body: { ...f.req.body, gardenHelpContextMessageId: 'tab-A-message' } },
@@ -787,6 +787,8 @@ describe('Garden Help fixed native approval (R2; existing SDK ToolNode/MemorySav
     expect(proposed(f).user_urgency).toBe('P3');
     expect(f.requests).toEqual([]);
     expect(f.db.readHelpSources).toHaveBeenCalledWith('native-user-A', own, [currentId]);
+    // One preview read, one submission read. Text and urgency share that second read.
+    expect(f.db.readHelpSources).toHaveBeenCalledTimes(2);
   });
 
   test.each(['P0', 'P1', 'P2', 'P3'])(
@@ -1074,7 +1076,7 @@ describe('Garden Help selected attachment and readonly Workspace boundaries (R2)
       heading: 'First step',
     });
   });
-  test('only explicit content selection reads original native bytes; a changed or inaccessible source fails revalidation', async () => {
+  test('only explicit selection reads attachment bytes; edits and lost access do not mutate captured copies', async () => {
     let bytes = 'ORIGINAL';
     const req = { user: { id: 'native-owner' } } as ServerRequest;
     const db = {
@@ -1141,15 +1143,45 @@ describe('Garden Help selected attachment and readonly Workspace boundaries (R2)
       'file',
       true,
     );
-    expect(await verifyHelpAttachment(req, db, evidence[0], deps)).toBe(true);
+    const [same] = await captureHelpAttachments(req, db, selected, deps);
+    expect(same.source.revision).toBe(evidence[0].source.revision);
+    expect(same.content_base64).toBe(evidence[0].content_base64);
     bytes = 'REVISED!';
-    expect(await verifyHelpAttachment(req, db, evidence[0], deps)).toBe(false);
-    (db.readHelpAttachment as jest.Mock).mockResolvedValue(null);
-    expect(await verifyHelpAttachment(req, db, evidence[0], deps)).toBe(false);
+    const [updated] = await captureHelpAttachments(req, db, selected, deps);
+    expect(updated.source.revision).not.toBe(evidence[0].source.revision);
+    expect(updated.content_base64).toBe(Buffer.from(bytes).toString('base64'));
+    jest.mocked(db.readHelpAttachment).mockResolvedValue(null);
+    await expect(captureHelpAttachments(req, db, selected, deps)).rejects.toThrow(
+      'SOURCE_UNAVAILABLE',
+    );
+    expect(evidence[0].content_base64).toBe(Buffer.from('ORIGINAL').toString('base64'));
     await expect(
       captureHelpAttachments(req, db, { ...selected, messageIds: ['different-branch'] }, deps),
     ).rejects.toThrow('INVALID_SOURCE');
   });
+  test('MCP responses stop at the byte limit across chunks', async () => {
+    const bytes = Buffer.from(
+      JSON.stringify({ result: { content: [{ type: 'text', text: '回答' }] } }),
+    );
+    expect((await readHelpResult(new Response(bytes), bytes.length, 'UNAVAILABLE')).text).toBe(
+      '回答',
+    );
+    const cancel = jest.fn();
+    const response = new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(bytes.subarray(0, -1));
+          controller.enqueue(bytes.subarray(-1));
+        },
+        cancel,
+      }),
+    );
+    await expect(
+      readHelpResult(response, bytes.length - 1, 'KNOWLEDGE_UNAVAILABLE'),
+    ).rejects.toThrow('KNOWLEDGE_UNAVAILABLE');
+    expect(cancel).toHaveBeenCalledTimes(1);
+  });
+
   test('knowledge uses only company Help manifest/allowlist and trusted subject, with immutable content hash', async () => {
     const content = 'Allowed published Help knowledge';
     const sha256 = createHash('sha256').update(content).digest('hex');

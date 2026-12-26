@@ -26,7 +26,8 @@ export interface HelpChatMethods {
   readHelpTurnContext(
     user: string,
     conversationId: string,
-    ids: string[],
+    messageId: string,
+    fallback?: 'legacy-anchor',
   ): Promise<HelpTurnContext | null>;
   bindHelpTurnContext(
     user: string,
@@ -98,33 +99,28 @@ export function createHelpChatMethods(mongoose: typeof import('mongoose')): Help
       );
       return result.matchedCount === 1;
     },
-    async readHelpTurnContext(user, conversationId, ids) {
-      const rows = await mongoose.models.Message.find({
-        user,
-        conversationId,
-        $or: [
-          { messageId: { $in: ids } },
-          { 'metadata.gardenHelpContext.origin_message_id': { $in: ids } },
-        ],
-        'metadata.gardenHelpContext': { $exists: true },
-      })
-        .select('messageId metadata.gardenHelpContext')
-        .lean();
-      const byId = new Map(
-        rows.flatMap((row) => [
-          [row.messageId, row.metadata.gardenHelpContext],
-          [row.metadata.gardenHelpContext.origin_message_id, row.metadata.gardenHelpContext],
-        ]),
-      );
-      return ids.map((id) => byId.get(id)).find((value) => value != null) ?? null;
+    async readHelpTurnContext(user, conversationId, messageId, fallback) {
+      const lookup = (key: string) =>
+        mongoose.models.Message.findOne({
+          user,
+          conversationId,
+          [key]: messageId,
+          'metadata.gardenHelpContext': { $exists: true },
+        })
+          .select('metadata.gardenHelpContext')
+          .lean<{ metadata: { gardenHelpContext: HelpTurnContext } }>();
+      const row =
+        (await lookup('messageId')) ??
+        (fallback === 'legacy-anchor'
+          ? await lookup('metadata.gardenHelpContext.origin_message_id')
+          : null);
+      return row?.metadata.gardenHelpContext ?? null;
     },
     async bindHelpTurnContext(user, conversationId, messageId, value) {
       // This is the already authenticated personal Help conversation. Native saves
       // subsequently fill the same row; metadata is never taken from the browser.
       if (!(await conversations().exists({ user, conversationId, gardenHelp: true })))
         throw new Error('UNAUTHENTICATED');
-      const existing = await this.readHelpTurnContext(user, conversationId, [messageId]);
-      if (existing) return existing;
       try {
         await mongoose.models.Message.updateOne(
           { user, conversationId, messageId, 'metadata.gardenHelpContext': { $exists: false } },
@@ -136,7 +132,7 @@ export function createHelpChatMethods(mongoose: typeof import('mongoose')): Help
         );
       } catch (error) {
         if ((error as { code?: number }).code !== 11000) throw error;
-        const winner = await this.readHelpTurnContext(user, conversationId, [messageId]);
+        const winner = await this.readHelpTurnContext(user, conversationId, messageId);
         if (!winner) throw error;
         return winner;
       }
@@ -194,18 +190,13 @@ export function createHelpChatMethods(mongoose: typeof import('mongoose')): Help
         .cursor();
       for await (const row of rows) {
         parents.set(row.messageId, row.parentMessageId);
-        while (next && parents.has(next) && !ids.has(next)) {
+        while (next && parents.has(next)) {
+          if (ids.has(next)) return [...ids];
           ids.add(next);
+          if (ids.size === count) return [...ids];
           next = parents.get(next);
-          if (count && ids.size === count) break;
         }
-        if (
-          !next ||
-          next === '00000000-0000-0000-0000-000000000000' ||
-          ids.has(next) ||
-          (count && ids.size === count)
-        )
-          break;
+        if (!next || next === '00000000-0000-0000-0000-000000000000') break;
       }
       return [...ids];
     },

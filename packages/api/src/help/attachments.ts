@@ -111,35 +111,3 @@ export async function captureHelpAttachments(
   }
   return evidence;
 }
-
-export async function verifyHelpAttachment(
-  req: ServerRequest,
-  db: HelpChatMethods,
-  item: HelpEvidence,
-  deps?: HelpDependencies,
-): Promise<boolean> {
-  const parts = item.source.id.split('/');
-  if (
-    parts.length !== 5 ||
-    parts[2] !== 'attachment' ||
-    !['content', 'metadata'].includes(parts[4])
-  )
-    return false;
-  try {
-    const current = await capture(
-      req,
-      db,
-      parts[0],
-      { messageId: parts[1], fileId: parts[3], content: parts[4] === 'content' },
-      deps,
-    );
-    return (
-      current.kind === item.kind &&
-      current.source.revision === item.source.revision &&
-      current.content_base64 === item.content_base64 &&
-      current.text === item.text
-    );
-  } catch {
-    return false;
-  }
-}

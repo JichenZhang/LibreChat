@@ -14,8 +14,12 @@ import {
   submitApprovedHelpExport,
   resolveGardenHelpConfig,
 } from './runtime';
-import { helpDocumentSource, readHelpKnowledge } from './workspace';
-import { captureHelpSelection } from './context';
+import {
+  captureHelpSelection,
+  captureHelpDocument,
+  legacyContextBody,
+  legacyDocumentBody,
+} from './context';
 
 type HelpRequest = Request & { user?: IUser; config?: AppConfig };
 const wrap =
@@ -138,59 +142,17 @@ export function createGardenHelpRouter(db: HelpChatMethods, deps?: HelpDependenc
   router.post(
     '/document',
     wrap(async (req, res) => {
-      const input = z
-        .object({
-          id: z.string().max(128),
-          version: z
-            .string()
-            .regex(/^[a-f0-9]{64}$/)
-            .optional(),
-          section: z.number().int().min(0).max(1000).optional(),
-          heading: z.string().max(512).optional(),
-        })
-        .strict()
-        .safeParse(req.body);
+      const input = legacyDocumentBody.safeParse(req.body);
       if (!input.success) return res.status(400).json({ error: { code: 'INVALID_SOURCE' } });
       try {
-        const cfg = resolveGardenHelpConfig(req.config!.gardenHelp)!;
-        const document = await readHelpKnowledge(
-          cfg.workspaceURL,
-          req.user!.openidId!,
-          deps?.workspaceSecret,
-          input.data.id,
+        // This legacy endpoint checks the requested version but returns a refreshable selection.
+        const { version, ...fields } = input.data;
+        const context = await captureHelpDocument(
+          req as ServerRequest,
+          { kind: 'document', ...fields },
+          deps,
+          version,
         );
-        const now = new Date().toISOString();
-        if (input.data.version && input.data.version !== document.version)
-          throw new Error('SOURCE_STALE');
-        const selected = helpDocumentSource(
-          input.data.id,
-          document,
-          input.data.section,
-          input.data.heading,
-        );
-        const context = {
-          captured_at: now,
-          label: selected.label,
-          selection: {
-            kind: 'document' as const,
-            id: input.data.id,
-            section: input.data.section,
-            heading: selected.heading,
-          },
-          evidence: [
-            {
-              kind: 'original_text' as const,
-              text: selected.content,
-              source: {
-                kind: 'help_document' as const,
-                id: selected.id,
-                revision: selected.revision,
-                retrieved_at: now,
-                range: selected.range,
-              },
-            },
-          ],
-        };
         if (!(await db.replaceHelpContext(req.user!.id, helpConversationId(req.user!.id), context)))
           return res.sendStatus(404);
         return res.json({ context });
@@ -202,30 +164,7 @@ export function createGardenHelpRouter(db: HelpChatMethods, deps?: HelpDependenc
   router.post(
     '/context',
     wrap(async (req, res) => {
-      const input = z
-        .object({
-          source: z
-            .object({
-              conversationId: z.string().uuid(),
-              messageIds: z.array(z.string().max(256)).min(1).max(16),
-              attachments: z
-                .array(
-                  z
-                    .object({
-                      messageId: z.string().max(256),
-                      fileId: z.string().max(256),
-                      content: z.boolean(),
-                    })
-                    .strict(),
-                )
-                .max(16)
-                .optional(),
-            })
-            .strict()
-            .nullable(),
-        })
-        .strict()
-        .safeParse(req.body);
+      const input = legacyContextBody.safeParse(req.body);
       if (!input.success) return res.status(400).json({ error: { code: 'INVALID_SOURCE' } });
       try {
         const context = input.data.source

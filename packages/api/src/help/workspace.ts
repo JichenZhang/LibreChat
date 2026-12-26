@@ -52,6 +52,35 @@ export function helpDocumentSource(
   };
 }
 
+/** Limit the complete response, including MCP's duplicate structured/text payloads. */
+export async function readHelpResult(
+  response: Response,
+  maxBytes: number,
+  failure: 'UNAVAILABLE' | 'KNOWLEDGE_UNAVAILABLE',
+): Promise<{ text?: string; structuredContent?: unknown }> {
+  if (!response.ok || !response.body) throw new Error(failure);
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > maxBytes) {
+      await reader.cancel();
+      throw new Error(failure);
+    }
+    chunks.push(value);
+  }
+  const { result } = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+    result?: { content?: { type: string; text?: string }[]; structuredContent?: unknown };
+  };
+  return {
+    structuredContent: result?.structuredContent,
+    text: result?.content?.find((part) => part.type === 'text')?.text,
+  };
+}
+
 /** A deliberately narrow adapter to the existing authorized Workspace reader.
  * It never loads the general MCP tool catalog or exposes an arbitrary path. */
 export async function readHelpKnowledge(
@@ -83,27 +112,8 @@ export async function readHelpKnowledge(
       }),
       signal: AbortSignal.timeout(12000),
     });
-    if (!response.ok || !response.body) throw new Error('KNOWLEDGE_UNAVAILABLE');
-    const reader = response.body.getReader();
-    const parts: Uint8Array[] = [];
-    let size = 0;
-    // MCP may return both structured and JSON-string content, including base64.
-    for (;;) {
-      const item = await reader.read();
-      if (item.done) break;
-      size += item.value.length;
-      if (size > maximum * 4 + 65536) {
-        await reader.cancel();
-        throw new Error('KNOWLEDGE_UNAVAILABLE');
-      }
-      parts.push(item.value);
-    }
-    const rpc = JSON.parse(Buffer.concat(parts).toString('utf8'));
-    const result =
-      rpc.result?.structuredContent ??
-      JSON.parse(
-        rpc.result?.content?.find((p: { type: string }) => p.type === 'text')?.text ?? '{}',
-      );
+    const rpc = await readHelpResult(response, maximum * 4 + 65536, 'KNOWLEDGE_UNAVAILABLE');
+    const result = rpc.structuredContent ?? JSON.parse(rpc.text ?? '{}');
     if (
       result.ok !== true ||
       result.truncated !== false ||

@@ -11,6 +11,7 @@ import type { HelpChatMethods, HelpSourceMessage } from '@librechat/data-schemas
 import type { HelpDependencies } from './attachments';
 import type { ServerRequest } from '~/types/http';
 import { helpDocumentSource, readHelpKnowledge } from './workspace';
+import { readRadarEdition, isRadarEdition } from './radar-edition';
 import { captureHelpAttachments } from './attachments';
 
 export type Config = NonNullable<z.output<typeof configSchema>['gardenHelp']>;
@@ -43,11 +44,7 @@ export function messageEvidence(
 export async function captureHelpContext(
   db: HelpChatMethods,
   userId: string,
-  source: {
-    conversationId: string;
-    messageIds: string[];
-    attachments?: { messageId: string; fileId: string; content: boolean }[];
-  },
+  source: ChatSource,
   req?: ServerRequest,
   deps?: HelpDependencies,
 ): Promise<HelpContext> {
@@ -85,38 +82,46 @@ export async function captureHelpContext(
   return context;
 }
 
+type ChatSource = Omit<Extract<HelpSourceSelection, { kind: 'chat' }>, 'kind'>;
+const chatSource = z
+  .object({
+    conversationId: z.string().uuid(),
+    messageIds: z.array(z.string().min(1).max(256)).min(1).max(16),
+    attachments: z
+      .array(
+        z
+          .object({
+            messageId: z.string().max(256),
+            fileId: z.string().max(256),
+            content: z.boolean(),
+          })
+          .strict(),
+      )
+      .max(16)
+      .optional(),
+  })
+  .strict();
+const documentSource = z
+  .object({
+    id: z.string().max(128),
+    version: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .optional(),
+    section: z.number().int().min(0).max(1000).optional(),
+    heading: z.string().max(512).optional(),
+  })
+  .strict();
+export const legacyContextBody: z.ZodType<{ source: ChatSource | null }> = z
+  .object({ source: chatSource.nullable() })
+  .strict();
+export const legacyDocumentBody: z.ZodType<
+  Omit<Extract<HelpSourceSelection, { kind: 'document' }>, 'kind'>
+> = documentSource;
+
 const selectionSchema = z.discriminatedUnion('kind', [
-  z
-    .object({
-      kind: z.literal('chat'),
-      conversationId: z.string().uuid(),
-      messageIds: z.array(z.string().min(1).max(256)).min(1).max(16),
-      attachments: z
-        .array(
-          z
-            .object({
-              messageId: z.string().max(256),
-              fileId: z.string().max(256),
-              content: z.boolean(),
-            })
-            .strict(),
-        )
-        .max(16)
-        .optional(),
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal('document'),
-      id: z.string().max(128),
-      version: z
-        .string()
-        .regex(/^[a-f0-9]{64}$/)
-        .optional(),
-      section: z.number().int().min(0).max(1000).optional(),
-      heading: z.string().max(512).optional(),
-    })
-    .strict(),
+  chatSource.extend({ kind: z.literal('chat') }),
+  documentSource.extend({ kind: z.literal('document') }),
   z
     .object({
       kind: z.literal('settings'),
@@ -157,40 +162,51 @@ export async function captureHelpSelection(
   input: HelpSourceSelection,
   deps?: HelpDependencies,
 ): Promise<HelpContext> {
+  if (!req.user?.id || !req.user.openidId) throw new Error('UNAUTHENTICATED');
   const source = selectionSchema.parse(input);
-  if (source.kind === 'chat') return captureHelpContext(db, req.user!.id, source, req, deps);
-  const now = new Date().toISOString();
+  if (source.kind === 'chat') return captureHelpContext(db, req.user.id, source, req, deps);
   if (source.kind === 'settings')
     return {
-      captured_at: now,
+      captured_at: new Date().toISOString(),
       selection: source,
       label: `Settings · ${source.tab}${source.section ? ` · ${source.section}` : ''}`,
       evidence: [],
     };
+  return captureHelpDocument(req, source, deps);
+}
+
+export async function captureHelpDocument(
+  req: ServerRequest,
+  source: Extract<HelpSourceSelection, { kind: 'document' }>,
+  deps?: HelpDependencies,
+  expectedVersion: string | undefined = source.version,
+): Promise<HelpContext> {
+  const now = new Date().toISOString();
   const config = resolveGardenHelpConfig(req.config?.gardenHelp)!;
-  const document = await readHelpKnowledge(
-    config.workspaceURL,
-    req.user!.openidId!,
-    deps?.workspaceSecret,
-    source.id,
-  );
-  if (source.version && source.version !== document.version) throw new Error('SOURCE_STALE');
-  const selected = helpDocumentSource(source.id, document, source.section, source.heading);
+  const { heading: requestedHeading, ...selection } = source;
+  let selected: ReturnType<typeof helpDocumentSource>;
+  if (isRadarEdition(source.id)) {
+    selected = await readRadarEdition(source, config.siteURL);
+  } else {
+    const document = await readHelpKnowledge(
+      config.workspaceURL,
+      req.user!.openidId!,
+      deps?.workspaceSecret,
+      source.id,
+    );
+    if (expectedVersion && expectedVersion !== document.version) throw new Error('SOURCE_STALE');
+    selected = helpDocumentSource(source.id, document, source.section, requestedHeading);
+  }
+  const { content, label, heading, id, revision, range } = selected;
   return {
     captured_at: now,
-    selection: { ...source, heading: selected.heading },
-    label: selected.label,
+    selection: heading === undefined ? selection : { ...selection, heading },
+    label,
     evidence: [
       {
         kind: 'original_text',
-        text: selected.content,
-        source: {
-          kind: 'help_document',
-          id: selected.id,
-          revision: selected.revision,
-          retrieved_at: now,
-          range: selected.range,
-        },
+        text: content,
+        source: { kind: 'help_document', id, revision, retrieved_at: now, range },
       },
     ],
   };

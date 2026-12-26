@@ -37,6 +37,7 @@ export type HelpSourceSelection =
   | { kind: 'document'; id: string; version?: string; section?: number; heading?: string }
   | { kind: 'settings'; tab: string; section?: string };
 export interface HelpTurnContext {
+  radarUnavailable?: boolean;
   origin_message_id?: string;
   /** Older pages the assistant actually consulted, separate from the initial selection. */
   earlier?: HelpEvidence[];

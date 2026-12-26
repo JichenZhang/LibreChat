@@ -50,17 +50,36 @@ test('message-bound context survives native metadata-only re-save, cannot be rep
     updatedAt: Date;
   }>();
   expect(updated!.updatedAt.getTime()).toBeGreaterThanOrEqual(previous!.updatedAt.getTime());
-  expect(await help.readHelpTurnContext(user, conversationId, [messageId])).toEqual(context);
+  expect(await help.readHelpTurnContext(user, conversationId, messageId)).toEqual(context);
   expect(
     await help.bindHelpTurnContext(user, conversationId, messageId, {
       context: null,
       status: 'none',
     }),
   ).toEqual(context);
-  expect(await help.readHelpTurnContext('other-user', conversationId, [messageId])).toBeNull();
+  expect(await help.readHelpTurnContext('other-user', conversationId, messageId)).toBeNull();
   await expect(
     help.bindHelpTurnContext('other-user', conversationId, messageId, context),
   ).rejects.toThrow('UNAUTHENTICATED');
+});
+
+test('a legacy client ID cannot supply context for a different native turn', async () => {
+  const user = new mongoose.Types.ObjectId().toHexString();
+  const conversationId = randomUUID();
+  await help.ensureHelpChat(user, conversationId, { endpoint: 'custom' });
+  const nativeId = randomUUID();
+  const old = { origin_message_id: nativeId, status: 'none' as const, context: null };
+  await help.bindHelpTurnContext(user, conversationId, randomUUID(), old);
+  expect(await help.readHelpTurnContext(user, conversationId, nativeId)).toBeNull();
+  expect(await help.readHelpTurnContext(user, conversationId, nativeId, 'legacy-anchor')).toEqual(
+    old,
+  );
+  const current = { status: 'unavailable' as const, context: null };
+  expect(await help.bindHelpTurnContext(user, conversationId, nativeId, current)).toEqual(current);
+  expect(await help.readHelpTurnContext(user, conversationId, nativeId)).toEqual(current);
+  expect(await help.readHelpTurnContext(user, conversationId, nativeId, 'legacy-anchor')).toEqual(
+    current,
+  );
 });
 
 test('concurrent opens preserve one private conversation per work chat, without reading its contents', async () => {

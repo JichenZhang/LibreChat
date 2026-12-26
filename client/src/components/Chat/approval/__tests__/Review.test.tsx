@@ -121,11 +121,41 @@ const pendingAction: Agents.PendingAction = {
   },
 };
 
-describe('app composer review panel', () => {
-  beforeEach(() => {
-    jest.clearAllMocks();
-  });
+function singleAction(name: string, args: Record<string, unknown>): Agents.PendingAction {
+  return {
+    ...pendingAction,
+    payload: {
+      type: 'tool_approval',
+      action_requests: [{ name, tool_call_id: 'call', arguments: args }],
+      review_configs: [
+        { action_name: name, tool_call_id: 'call', allowed_decisions: ['approve', 'reject'] },
+      ],
+    },
+  };
+}
 
+function renderReview(
+  store: ReturnType<typeof createStore>,
+  pending: Agents.PendingAction,
+  children = <PendingToolApprovalPanel conversationId="conversation-1" />,
+) {
+  store.set(pendingApprovalActionFamily('conversation-1'), pending);
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <RecoilRoot>
+        <JotaiProvider store={store}>
+          <ChatSettingsContext.Provider value={{ ...defaultChatSettings, getEphemeralAgent }}>
+            <ChatContext.Provider value={chatContextValue}>
+              <ApprovalProvider pendingAction={pending}>{children}</ApprovalProvider>
+            </ChatContext.Provider>
+          </ChatSettingsContext.Provider>
+        </JotaiProvider>
+      </RecoilRoot>
+    </QueryClientProvider>,
+  );
+}
+
+describe('app composer review panel', () => {
   test('a single decision inside a Help pane resumes only its own action', async () => {
     const store = createStore();
     const id = 'help-A';
@@ -134,54 +164,26 @@ describe('app composer review panel', () => {
       index: 3,
       conversation: { ...chatContextValue!.conversation!, conversationId: id, gardenHelp: true },
     };
-    const pending: Agents.PendingAction = {
-      ...pendingAction,
+    const pending = {
+      ...singleAction('help_submit_feedback', {
+        package_json: JSON.stringify({
+          shared: { title: 'Synthetic only' },
+          summary: {},
+          evidence: [],
+        }),
+      }),
       conversationId: id,
       actionId: 'help-action',
-      payload: {
-        type: 'tool_approval',
-        action_requests: [
-          {
-            name: 'help_submit_feedback',
-            tool_call_id: 'help-call',
-            arguments: {
-              package_json: JSON.stringify({
-                shared: { title: 'Synthetic only' },
-                summary: {},
-                evidence: [],
-              }),
-            },
-          },
-        ],
-        review_configs: [
-          {
-            action_name: 'help_submit_feedback',
-            tool_call_id: 'help-call',
-            allowed_decisions: ['approve', 'reject'],
-          },
-        ],
-      },
     };
-    store.set(pendingApprovalActionFamily('conversation-1'), pendingAction);
     store.set(pendingApprovalActionFamily(id), pending);
-    render(
-      <QueryClientProvider client={new QueryClient()}>
-        <RecoilRoot>
-          <JotaiProvider store={store}>
-            <ChatSettingsContext.Provider value={{ ...defaultChatSettings, getEphemeralAgent }}>
-              <ChatContext.Provider value={chatContextValue}>
-                <ApprovalProvider pendingAction={pendingAction}>
-                  <ChatContext.Provider value={side}>
-                    <ApprovalProvider pendingAction={pending}>
-                      <PendingToolApprovalPanel conversationId={id} />
-                    </ApprovalProvider>
-                  </ChatContext.Provider>
-                </ApprovalProvider>
-              </ChatContext.Provider>
-            </ChatSettingsContext.Provider>
-          </JotaiProvider>
-        </RecoilRoot>
-      </QueryClientProvider>,
+    renderReview(
+      store,
+      pendingAction,
+      <ChatContext.Provider value={side}>
+        <ApprovalProvider pendingAction={pending}>
+          <PendingToolApprovalPanel conversationId={id} />
+        </ApprovalProvider>
+      </ChatContext.Provider>,
     );
     expect(await screen.findByText('Synthetic only')).toBeVisible();
     fireEvent.click(screen.getByRole('button', { name: 'com_ui_help_submit' }));
@@ -192,7 +194,7 @@ describe('app composer review panel', () => {
         actionId: 'help-action',
         decisions: [
           expect.objectContaining({
-            tool_call_id: 'help-call',
+            tool_call_id: 'call',
             decision: 'approve',
             scope: 'once',
           }),
@@ -202,63 +204,37 @@ describe('app composer review panel', () => {
     );
     expect(store.get(pendingApprovalActionFamily('conversation-1'))).toBe(pendingAction);
   });
+
   test.each([
     ['garden_website_publish', 'com_ui_website_publish', 'approve'],
     ['garden_website_publish', 'com_ui_cancel', 'reject'],
     ['garden_website_share', 'com_ui_website_share', 'approve'],
     ['garden_website_share', 'com_ui_cancel', 'reject'],
-  ])('the %s card sends only one %s for the displayed revision', async (name, button, decision) => {
+  ])('the %s card sends only one %s for the displayed revision', (name, button, decision) => {
     const store = createStore();
-    const pending: Agents.PendingAction = {
-      ...pendingAction,
-      payload: {
-        type: 'tool_approval',
-        action_requests: [
-          {
-            name,
-            tool_call_id: 'call',
-            arguments: { version: 'v4', summary: 'Replace logo' },
-          },
-        ],
-        review_configs: [
-          { action_name: name, tool_call_id: 'call', allowed_decisions: ['approve', 'reject'] },
-        ],
-      },
-    };
-    store.set(pendingApprovalActionFamily('conversation-1'), pending);
+    const share = name === 'garden_website_share';
+    const version = 'v4';
+    const pending = singleAction(name, { version, summary: 'Replace logo' });
     const part: StoredContentPart = {
       type: ContentTypes.TOOL_CALL,
       tool_call: {
         id: 'call',
-        name: name === 'garden_website_share' ? 'garden_website_preview' : 'garden_website_prepare',
-        args: { version: 'v4', summary: 'Replace logo' },
+        name: share ? 'garden_website_preview' : 'garden_website_prepare',
+        args: share ? { draft: version } : { version },
         approval: { actionId: pending.actionId, allowed_decisions: ['approve', 'reject'] },
       },
     };
-    render(
-      <QueryClientProvider client={new QueryClient()}>
-        <RecoilRoot>
-          <JotaiProvider store={store}>
-            <ChatSettingsContext.Provider value={{ ...defaultChatSettings, getEphemeralAgent }}>
-              <ChatContext.Provider value={chatContextValue}>
-                <ApprovalProvider pendingAction={pending}>
-                  <Part
-                    part={part}
-                    isSubmitting={false}
-                    showCursor={false}
-                    isCreatedByUser={false}
-                  />
-                  <PendingToolApprovalPanel conversationId="conversation-1" />
-                </ApprovalProvider>
-              </ChatContext.Provider>
-            </ChatSettingsContext.Provider>
-          </JotaiProvider>
-        </RecoilRoot>
-      </QueryClientProvider>,
+    renderReview(
+      store,
+      pending,
+      <>
+        <Part part={part} isSubmitting={false} showCursor={false} isCreatedByUser={false} />
+        <PendingToolApprovalPanel conversationId="conversation-1" />
+      </>,
     );
     expect(screen.getByText('Replace logo')).toBeVisible();
     expect(screen.getByText('Version v4')).toBeVisible();
-    if (name === 'garden_website_share') {
+    if (share) {
       expect(screen.getByText('com_ui_website_public_notice')).toBeVisible();
       expect(screen.queryByText('com_ui_website_publish')).toBeNull();
     }
@@ -273,25 +249,11 @@ describe('app composer review panel', () => {
       decisions: [{ tool_call_id: 'call', decision, scope: 'once' }],
     });
   });
+
   test('Continue sends the whole batch with the conversation fields through the app host', async () => {
     const jotaiStore = createStore();
-    jotaiStore.set(pendingApprovalActionFamily('conversation-1'), pendingAction);
     jotaiStore.set(activeGenerationCreatedAtByConvoId('conversation-1'), 1000);
-    render(
-      <QueryClientProvider client={new QueryClient()}>
-        <RecoilRoot>
-          <JotaiProvider store={jotaiStore}>
-            <ChatSettingsContext.Provider value={{ ...defaultChatSettings, getEphemeralAgent }}>
-              <ChatContext.Provider value={chatContextValue}>
-                <ApprovalProvider pendingAction={pendingAction}>
-                  <PendingToolApprovalPanel conversationId="conversation-1" />
-                </ApprovalProvider>
-              </ChatContext.Provider>
-            </ChatSettingsContext.Provider>
-          </JotaiProvider>
-        </RecoilRoot>
-      </QueryClientProvider>,
-    );
+    renderReview(jotaiStore, pendingAction);
 
     await screen.findByRole('region', { name: 'Review 2 actions' });
     const approvals = screen.getAllByRole('button', { name: 'Approve' });

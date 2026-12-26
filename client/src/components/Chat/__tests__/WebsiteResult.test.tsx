@@ -15,19 +15,18 @@ const opening = { data: { status: 'opening', previewUrl, attempt } };
 const receipt = { data: { status: 'viewed' } };
 const fetchPage = jest.fn();
 const originalFetch = global.fetch;
-beforeEach(() => {
-  global.fetch = fetchPage.mockReset().mockResolvedValue({
-    status: 200,
-    headers: { get: (name: string) => (name === 'X-Garden-Version' ? 'v2' : null) },
-    text: async () => '<html>Website</html>',
-  });
-});
 afterEach(() => {
   global.fetch = originalFetch;
 });
 
 function show(status = 'ready') {
-  const view = jest.spyOn(axios, 'post');
+  const page = {
+    status: 200,
+    headers: new Headers({ 'X-Garden-Version': 'v2' }),
+    text: jest.fn(async () => '<html>Website</html>'),
+  };
+  global.fetch = fetchPage.mockReset().mockResolvedValue(page);
+  const view = jest.spyOn(axios, 'post').mockRejectedValue(new Error('unexpected request'));
   const tab = {
     opener: window,
     closed: false,
@@ -50,14 +49,18 @@ function show(status = 'ready') {
   expect(view).not.toHaveBeenCalled();
   expect(open).not.toHaveBeenCalled();
   expect(fetchPage).not.toHaveBeenCalled();
-  return { view, open, tab };
+  return { view, open, tab, page };
+}
+
+function clickPreview() {
+  fireEvent.click(screen.getByRole('button'));
 }
 
 test('a verified homepage loads before navigation and only then sends the receipt', async () => {
-  const { tab, view } = show();
+  const { tab, view, page } = show();
   view.mockResolvedValueOnce(opening).mockResolvedValueOnce(receipt);
   expect(screen.getByRole('link')).toHaveAttribute('href', 'https://example.org/#item-1');
-  fireEvent.click(screen.getByRole('button'));
+  clickPreview();
   await waitFor(() => expect(view).toHaveBeenCalledTimes(2));
   expect(fetchPage).toHaveBeenCalledWith(
     new URL(previewUrl).origin + '/',
@@ -69,6 +72,9 @@ test('a verified homepage loads before navigation and only then sends the receip
     }),
   );
   expect(tab.location.replace).toHaveBeenCalledWith(previewUrl);
+  expect(page.text.mock.invocationCallOrder[0]).toBeLessThan(
+    tab.location.replace.mock.invocationCallOrder[0],
+  );
   expect(tab.location.replace.mock.invocationCallOrder[0]).toBeLessThan(
     view.mock.invocationCallOrder[1],
   );
@@ -83,57 +89,65 @@ test('a verified homepage loads before navigation and only then sends the receip
 test('blocked popups do not record a view', async () => {
   const { open, view } = show();
   open.mockReturnValue(null);
-  fireEvent.click(screen.getByRole('button'));
+  clickPreview();
   expect(await screen.findByRole('alert')).toBeVisible();
   expect(view).not.toHaveBeenCalled();
 });
 
 test.each([
-  'closed during opening',
-  'closed during fetch',
-  'wrong version',
-  'failed load',
-  'invalid URL',
-  'missing attempt',
-  'failed navigation',
-  'stale',
-])('no receipt for %s', async (failure) => {
-  const { tab, view } = show();
+  ['invalid URL', { ...opening.data, previewUrl: 'javascript:alert(1)' }],
+  ['missing attempt', { status: 'opening', previewUrl }],
+  ['stale card', null],
+] as const)('no public request or receipt for %s', async (_, data) => {
+  const fixture = show();
+  if (data) fixture.view.mockResolvedValueOnce({ data });
+  else fixture.view.mockRejectedValueOnce(new Error('conflict'));
+  await expectNoReceipt(fixture);
+  expect(fetchPage).not.toHaveBeenCalled();
+});
+
+test.each([
+  ['wrong version', { headers: new Headers({ 'X-Garden-Version': 'v1' }) }],
+  ['failed load', { status: 404 }],
+  ['empty homepage', { text: async () => '' }],
+] as const)('no navigation or receipt for %s', async (_, change) => {
+  const fixture = show();
+  fixture.view.mockResolvedValueOnce(opening);
+  fetchPage.mockResolvedValueOnce({ ...fixture.page, ...change });
+  await expectNoReceipt(fixture);
+  expect(fixture.tab.location.replace).not.toHaveBeenCalled();
+});
+
+test.each(['opening', 'fetch', 'navigation'])('tab failure during %s', async (step) => {
+  const fixture = show();
+  const { tab, view, page } = fixture;
   view.mockImplementationOnce(async () => {
-    if (failure === 'stale') throw new Error('conflict');
-    if (failure === 'closed during opening') tab.closed = true;
-    if (failure === 'invalid URL')
-      return { data: { ...opening.data, previewUrl: 'javascript:alert(1)' } };
-    if (failure === 'missing attempt') return { data: { status: 'opening', previewUrl } };
+    if (step === 'opening') tab.closed = true;
     return opening;
   });
-  if (failure === 'failed navigation')
-    tab.location.replace.mockImplementation(() => {
-      throw new Error('denied');
-    });
-  if (failure === 'failed load') fetchPage.mockResolvedValueOnce({ status: 404 });
-  if (failure === 'wrong version')
-    fetchPage.mockResolvedValueOnce({ status: 200, headers: { get: () => 'v1' } });
-  if (failure === 'closed during fetch')
-    fetchPage.mockResolvedValueOnce({
-      status: 200,
-      headers: { get: () => 'v2' },
-      text: async () => {
-        tab.closed = true;
-        return 'ok';
-      },
-    });
-  fireEvent.click(screen.getByRole('button'));
+  page.text.mockImplementationOnce(async () => {
+    if (step === 'fetch') tab.closed = true;
+    return 'ok';
+  });
+  tab.location.replace.mockImplementation(() => {
+    throw new Error('denied');
+  });
+  await expectNoReceipt(fixture);
+  expect(tab.location.replace).toHaveBeenCalledTimes(step === 'navigation' ? 1 : 0);
+});
+
+async function expectNoReceipt({ tab, view }: ReturnType<typeof show>) {
+  clickPreview();
   expect(await screen.findByRole('alert')).toBeVisible();
   expect(view).toHaveBeenCalledTimes(1);
   expect(screen.getByRole('button')).toBeEnabled();
   if (!tab.closed) expect(tab.close).toHaveBeenCalled();
-});
+}
 
 test('a lost receipt requires a fresh click and never retries automatically', async () => {
   const { tab, view } = show();
   view.mockResolvedValueOnce(opening).mockRejectedValueOnce(new Error('lost'));
-  fireEvent.click(screen.getByRole('button'));
+  clickPreview();
   expect(await screen.findByRole('alert')).toBeVisible();
   expect(view).toHaveBeenCalledTimes(2);
   expect(tab.location.replace).toHaveBeenCalledWith(previewUrl);
@@ -143,7 +157,7 @@ test('a lost receipt requires a fresh click and never retries automatically', as
   view
     .mockResolvedValueOnce({ data: { ...opening.data, attempt: next } })
     .mockResolvedValueOnce(receipt);
-  fireEvent.click(screen.getByRole('button'));
+  clickPreview();
   await waitFor(() => expect(view).toHaveBeenCalledTimes(4));
   expect(JSON.parse(String(view.mock.calls[3][1])).opened).toBe(next);
 });

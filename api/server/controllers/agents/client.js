@@ -3911,11 +3911,6 @@ class AgentClient extends BaseClient {
     return true;
   }
 
-  websiteForRun(approval) {
-    const subject = this.options.req.user?.openidId;
-    return createGardenWebsite(process.env, subject, this.conversationId, approval);
-  }
-
   /**
    * Surface any human-in-the-loop interrupt the SDK captured during the most
    * recent `processStream` / `resume`. When the run paused for tool approval (or
@@ -4251,7 +4246,11 @@ class AgentClient extends BaseClient {
         ...(skillLearning?.admission ?? []),
       ];
       const askUserQuestionAdminDisabled = isAskUserQuestionAdminDisabled(appConfig);
-      const website = this.websiteForRun();
+      const website = createGardenWebsite(
+        process.env,
+        this.options.req.user?.openidId,
+        this.conversationId,
+      );
       const runCanPause = canAgentGraphPause({
         gardenHelp: isGardenHelpRequest(this.options.req),
         policy: effectiveToolApprovalPolicy,
@@ -5579,7 +5578,12 @@ class AgentClient extends BaseClient {
       const activityHandlers =
         activityPhase?.handlers(offsetHandlers) ??
         (activityLabel ? createAssistantPhaseStampingHandlers(offsetHandlers) : offsetHandlers);
-      const website = this.websiteForRun(gardenWebsite);
+      const website = createGardenWebsite(
+        process.env,
+        req.user?.openidId,
+        this.conversationId,
+        gardenWebsite,
+      );
       run = await createRun({
         gardenWebsite: website?.tools,
         gardenHelp: await createGardenHelpRuntime(this.options.req, db, this.parentMessageId, {

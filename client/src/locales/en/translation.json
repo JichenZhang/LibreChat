@@ -5890,7 +5890,7 @@
   "com_ui_help_own": "My feedback",
   "com_ui_help_issues": "Shared issue",
   "com_ui_help_check": "Check submission result",
-  "com_ui_help_move": "Drag to move Garden Help; use the title-bar grip to move with arrow keys or reset with Home.",
+  "com_ui_help_move": "Drag to move the Help button.",
   "com_ui_help_window_move": "Move Help window (arrow keys to move, Home to reset)",
   "com_ui_help_expand_hint": "Expand in a new tab",
   "com_ui_help_source": "Source snapshot",

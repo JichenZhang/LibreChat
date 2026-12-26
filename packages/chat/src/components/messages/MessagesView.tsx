@@ -262,7 +262,9 @@ export default function MessagesView({
                   fontSize,
                 )}
               >
-                {localize('com_ui_nothing_found')}
+                {localize(
+                  conversation?.gardenHelp ? 'com_ui_help_greeting' : 'com_ui_nothing_found',
+                )}
               </div>
             ) : (
               <>

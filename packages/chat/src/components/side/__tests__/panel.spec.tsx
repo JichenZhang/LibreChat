@@ -948,6 +948,12 @@ describe('SideChatPanel', () => {
     expect(onClose).toHaveBeenCalledTimes(2);
   });
 
+  it('welcomes a first Help question in an empty side chat', async () => {
+    setup({ chat: { conversation: { ...conversation, gardenHelp: true } }, stored: [] });
+    expect(await screen.findByText('What would you like help with?')).toBeVisible();
+    expect(screen.queryByText('Nothing found')).not.toBeInTheDocument();
+  });
+
   it('keeps Help and the draft on a blocked popup and closes only after the new tab opens', async () => {
     const openSeparate = jest.fn().mockReturnValueOnce(false).mockReturnValueOnce(true);
     const help = { ...conversation, gardenHelp: true };

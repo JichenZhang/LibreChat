@@ -1,11 +1,6 @@
 import { createHash } from 'node:crypto';
 import { GraphEvents } from '@librechat/agents';
-import {
-  HELP_PACKAGE_MAX_BYTES,
-  HELP_SUBMIT_TOOL,
-  WEBSITE_PUBLISH,
-  WEBSITE_SHARE,
-} from 'librechat-data-provider';
+import { HELP_PACKAGE_MAX_BYTES, HELP_SUBMIT_TOOL } from 'librechat-data-provider';
 import type {
   ToolApprovalDecision,
   ToolApprovalDecisionMap,
@@ -16,8 +11,8 @@ import type {
 } from '@librechat/agents';
 import type { HelpApprovedExport, HelpSeal } from 'librechat-data-provider';
 import type { Agents, TMessageContentParts } from 'librechat-data-provider';
+import { isToolApprovalPayloadValid, matchesWebsiteApproval } from './policy';
 import { ASK_USER_QUESTION_TOOL_NAME } from './askUserQuestionTool';
-import { isToolApprovalPayloadValid } from './policy';
 
 /**
  * Translate the host-facing approval wire format into the SDK's resume value.
@@ -422,6 +417,22 @@ export function resolveToolApprovalResume(
   if (undecided.length > 0) {
     return { status: 400, error: 'Every paused tool call must be decided', undecided };
   }
+  const [choice] = resolutions;
+  if (
+    !matchesWebsiteApproval(payload, pending?.gardenWebsite, pending?.conversationId) ||
+    (pending?.gardenWebsite &&
+      (!pending.actionId ||
+        (choice.decision !== 'approve' && choice.decision !== 'reject') ||
+        (choice.scope != null && choice.scope !== 'once') ||
+        choice.editedArguments != null ||
+        choice.responseText != null))
+  ) {
+    return {
+      status: 403,
+      error: 'Website changes require a fixed one-time approval',
+      disallowed: resolutions.map((item) => item.tool_call_id),
+    };
+  }
   const disallowed = findDisallowedDecisions(payload, resolutions);
   if (disallowed.length > 0) {
     return { status: 403, error: 'Decision not permitted for one or more tools', disallowed };
@@ -435,35 +446,6 @@ export function resolveToolApprovalResume(
     };
   }
   const resumeValue = mapToolApprovalResolutions(resolutions);
-  if (
-    pending?.gardenWebsite ||
-    payload.action_requests.some(({ name }) => name === WEBSITE_PUBLISH || name === WEBSITE_SHARE)
-  ) {
-    const saved = pending?.gardenWebsite;
-    const request = payload.action_requests[0];
-    const choice = resolutions[0];
-    if (
-      !saved?.ticket ||
-      !pending?.actionId ||
-      saved.conversationId !== pending.conversationId ||
-      payload.action_requests.length !== 1 ||
-      request.name !== (saved.action === 'share' ? WEBSITE_SHARE : WEBSITE_PUBLISH) ||
-      saved.callId !== request.tool_call_id ||
-      typeof request.arguments !== 'object' ||
-      saved.version !== request.arguments?.version ||
-      (choice.decision !== 'approve' && choice.decision !== 'reject') ||
-      (choice.scope != null && choice.scope !== 'once') ||
-      choice.editedArguments != null ||
-      choice.responseText != null
-    ) {
-      return {
-        status: 403,
-        error: 'Website changes require a fixed one-time approval',
-        disallowed: resolutions.map((item) => item.tool_call_id),
-      };
-    }
-    return { resumeValue };
-  }
   for (const request of payload.action_requests) {
     if (request.name !== HELP_SUBMIT_TOOL) continue;
     const resolution = resolutions.find((r) => r.tool_call_id === request.tool_call_id);

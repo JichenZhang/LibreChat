@@ -270,6 +270,50 @@ describe('ordinary chat website tools', () => {
     },
   );
 
+  it('cannot share and publish with the same decision when both tools run together', async () => {
+    const fetch = jest.spyOn(global, 'fetch').mockRejectedValue(new Error('unexpected request'));
+    fetch.mockResolvedValueOnce(
+      response({
+        ...ready,
+        draft: version,
+        status: 'pending',
+        ticket,
+        expiresAt: Date.now() + 60000,
+      }),
+    );
+    const saver = new MemorySaver();
+    const runtime = createGardenWebsite(env, subject, conversationId)!;
+    const run = graph(saver, runtime);
+    const message = new AIMessage({
+      content: '',
+      tool_calls: [
+        { id: callId, name: WEBSITE_PREVIEW, args: { draft: version } },
+        { id: 'sibling', name: WEBSITE_PREPARE, args: { version } },
+      ],
+    });
+    await run.invoke({ messages: [message] }, config);
+    const state = await run.getState(config);
+    expect(state.tasks[0].interrupts).toHaveLength(1);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const raw = state.tasks[0].interrupts[0].value as Parameters<typeof buildPendingAction>[0];
+    const pending = buildPendingAction(raw, {
+      conversationId,
+      streamId: conversationId,
+      websiteReview: runtime.pending,
+    });
+    expect(pending.gardenWebsite).toMatchObject({ callId, action: 'share' });
+    fetch.mockResolvedValueOnce(response({ status: 'checking', message: 'ok' }));
+    const resumed = graph(
+      saver,
+      createGardenWebsite(env, subject, conversationId, pending.gardenWebsite)!,
+    );
+    await resumed.invoke(new Command({ resume: { [callId]: { type: 'approve' } } }), config);
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([
+      'https://internal.example.org/v1/preview',
+      'https://internal.example.org/v1/share',
+    ]);
+  });
+
   it('rejects forged, edited, remembered, cross-call and client-only approvals', async () => {
     const { payload, pending, fetch } = await pause();
     const approve = { tool_call_id: callId, decision: 'approve' } as const;
@@ -290,6 +334,46 @@ describe('ordinary chat website tools', () => {
     }
     expect(() => buildPendingAction(payload, { streamId: conversationId })).toThrow();
     expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('binds the interrupted summary and version to the private card before displaying it', async () => {
+    const { raw, ctx } = await pause();
+    if (raw.type !== 'garden_website') throw new Error('Expected website interrupt');
+    for (const change of [
+      { summary: 'A different change' },
+      { version: 'v1' },
+      { callId: 'other' },
+      { action: 'share' as const },
+    ]) {
+      expect(() => buildPendingAction({ ...raw, ...change }, ctx)).toThrow();
+    }
+    expect(() => buildPendingAction(raw, { ...ctx, conversationId: 'other' })).toThrow();
+  });
+
+  it('rejects altered or mixed review requests even with a valid ticket', async () => {
+    const { payload, pending } = await pause();
+    const approve = { tool_call_id: callId, decision: 'approve' } as const;
+    const [request] = payload.action_requests;
+    for (const change of [
+      { arguments: { version: 'v1', summary } },
+      { name: WEBSITE_SHARE },
+      { name: 'other' },
+    ]) {
+      const card = { ...payload, action_requests: [{ ...request, ...change }] };
+      expect(resolveToolApprovalResume(card, [approve], pending)).toHaveProperty('status', 403);
+    }
+    const other = { ...request, name: 'other', tool_call_id: 'sibling' };
+    const mixed = {
+      ...payload,
+      action_requests: [other, request],
+      review_configs: [
+        { ...payload.review_configs[0], action_name: 'other', tool_call_id: 'sibling' },
+        ...payload.review_configs,
+      ],
+    };
+    const choices = [{ ...approve, tool_call_id: 'sibling' }, approve];
+    expect(resolveToolApprovalResume(mixed, choices, pending)).toHaveProperty('status', 403);
+    expect(resolveToolApprovalResume(mixed, choices)).toHaveProperty('status', 403);
   });
 
   it.each([

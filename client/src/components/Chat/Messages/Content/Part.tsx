@@ -1,7 +1,8 @@
 import { memo } from 'react';
 import { useMessageContext } from '@librechat/chat/react';
 import { clickHouseToolInfo } from '@librechat/chat/clickhouse';
-import { Part as ChatPart, extendPartRenderers } from '@librechat/chat/components';
+import { WEBSITE_PREPARE, WEBSITE_PREVIEW } from 'librechat-data-provider';
+import { Part as ChatPart, extendPartRenderers, partRenderers } from '@librechat/chat/components';
 import type { StoredContentPart, TAttachment } from 'librechat-data-provider';
 import type { PartRenderers } from '@librechat/chat/components';
 /** Registers the key dialog and recovery actions an error part draws through the host. */
@@ -29,11 +30,17 @@ function HelpReceipt({ output }: { output?: string }) {
 
 export const renderers: PartRenderers = extendPartRenderers({
   matchToolInfo: clickHouseToolInfo(),
+  // The composer owns the website summary and its one-time publish/cancel controls.
+  wrapTool(card, props) {
+    const { name, approval, output } = props.toolCall;
+    if (approval && !output && (name === WEBSITE_PREPARE || name === WEBSITE_PREVIEW)) return card;
+    return partRenderers().wrapTool?.(card, props);
+  },
   tools: {
     help_submit_feedback: ({ toolCall }) => <HelpReceipt output={toolCall.output ?? undefined} />,
-    garden_website_preview: ({ toolCall }) => <WebsiteResult output={toolCall.output} />,
+    [WEBSITE_PREVIEW]: ({ toolCall }) => <WebsiteResult output={toolCall.output} />,
     garden_website_status: ({ toolCall }) => <WebsiteResult output={toolCall.output} />,
-    garden_website_prepare: ({ toolCall }) => <WebsiteResult output={toolCall.output} />,
+    [WEBSITE_PREPARE]: ({ toolCall }) => <WebsiteResult output={toolCall.output} />,
   },
 });
 

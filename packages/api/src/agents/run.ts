@@ -4149,13 +4149,7 @@ export async function createRun({
     });
   }
 
-  if (
-    hitl ||
-    asksUserQuestions ||
-    (gardenHelp && hitlCapable) ||
-    websiteTools ||
-    eventActorCheckpointing
-  ) {
+  if (hitl || asksUserQuestions || gardenHelp || websiteTools || eventActorCheckpointing) {
     const checkpointer = await getAgentCheckpointer(
       agentsEndpointConfig?.checkpointer,
       conversationId ?? requestBody?.conversationId,

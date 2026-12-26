@@ -1,5 +1,6 @@
 import React from 'react';
 import { RecoilRoot } from 'recoil';
+import { ContentTypes } from 'librechat-data-provider';
 import { Provider as JotaiProvider, createStore } from 'jotai';
 import { fireEvent, render, screen } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -7,13 +8,18 @@ import {
   activeGenerationCreatedAtByConvoId,
   pendingApprovalActionFamily,
 } from '@librechat/chat/react';
-import type { Agents } from 'librechat-data-provider';
+import type { Agents, StoredContentPart } from 'librechat-data-provider';
 import { ChatSettingsContext, defaultChatSettings } from '~/Providers/ChatSettingsContext';
 import ApprovalProvider from '~/components/Chat/Messages/Content/ApprovalContext';
 import { ChatContext } from '~/Providers/ChatContext';
 import { PendingToolApprovalPanel } from '../Review';
+import Part from '../../Messages/Content/Part';
 
 const mockApprovalMutate = jest.fn();
+
+jest.mock('~/components/Messages/Content/Error/register', () => ({}));
+jest.mock('../../Messages/Content/toolCallSlots', () => ({}));
+jest.mock('~/hooks/Input/useAskAnswerMode', () => jest.fn());
 
 jest.mock('@librechat/client', () => ({
   ...jest.requireActual('@librechat/client'),
@@ -220,6 +226,15 @@ describe('app composer review panel', () => {
       },
     };
     store.set(pendingApprovalActionFamily('conversation-1'), pending);
+    const part: StoredContentPart = {
+      type: ContentTypes.TOOL_CALL,
+      tool_call: {
+        id: 'call',
+        name: name === 'garden_website_share' ? 'garden_website_preview' : 'garden_website_prepare',
+        args: { version: 'v4', summary: 'Replace logo' },
+        approval: { actionId: pending.actionId, allowed_decisions: ['approve', 'reject'] },
+      },
+    };
     render(
       <QueryClientProvider client={new QueryClient()}>
         <RecoilRoot>
@@ -227,6 +242,12 @@ describe('app composer review panel', () => {
             <ChatSettingsContext.Provider value={{ ...defaultChatSettings, getEphemeralAgent }}>
               <ChatContext.Provider value={chatContextValue}>
                 <ApprovalProvider pendingAction={pending}>
+                  <Part
+                    part={part}
+                    isSubmitting={false}
+                    showCursor={false}
+                    isCreatedByUser={false}
+                  />
                   <PendingToolApprovalPanel conversationId="conversation-1" />
                 </ApprovalProvider>
               </ChatContext.Provider>

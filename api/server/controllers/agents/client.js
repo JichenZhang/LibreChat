@@ -3911,6 +3911,11 @@ class AgentClient extends BaseClient {
     return true;
   }
 
+  websiteForRun(approval) {
+    const subject = this.options.req.user?.openidId;
+    return createGardenWebsite(process.env, subject, this.conversationId, approval);
+  }
+
   /**
    * Surface any human-in-the-loop interrupt the SDK captured during the most
    * recent `processStream` / `resume`. When the run paused for tool approval (or
@@ -3924,8 +3929,9 @@ class AgentClient extends BaseClient {
    *
    * @param {AgentRun} run
    * @param {string} [streamId]
+   * @param {object} [websiteReview] Private approval from this run only.
    */
-  async handleRunInterrupt(run, streamId) {
+  async handleRunInterrupt(run, streamId, websiteReview) {
     if (!streamId || typeof run?.getInterrupt !== 'function') {
       return;
     }
@@ -4051,7 +4057,7 @@ class AgentClient extends BaseClient {
     const pendingAction = buildPendingAction(
       describeRememberedToolApprovals(interruptPayload, toolApprovalBindings, run),
       {
-        websiteReview: this.gardenWebsite?.pending,
+        websiteReview,
         streamId,
         conversationId: this.conversationId,
         // runId mirrors the LangGraph checkpoint namespace when the SDK provides it
@@ -4245,11 +4251,7 @@ class AgentClient extends BaseClient {
         ...(skillLearning?.admission ?? []),
       ];
       const askUserQuestionAdminDisabled = isAskUserQuestionAdminDisabled(appConfig);
-      this.gardenWebsite = createGardenWebsite(
-        process.env,
-        this.options.req.user?.openidId,
-        this.conversationId,
-      );
+      const website = this.websiteForRun();
       const runCanPause = canAgentGraphPause({
         gardenHelp: isGardenHelpRequest(this.options.req),
         policy: effectiveToolApprovalPolicy,
@@ -4269,7 +4271,7 @@ class AgentClient extends BaseClient {
         ),
       });
       const runUsesCheckpointer = agentRunUsesCheckpointer({
-        gardenWebsite: !!this.gardenWebsite && showsApprovalCard(this.options.req),
+        gardenWebsite: !!website && showsApprovalCard(this.options.req),
         gardenHelp: isGardenHelpRequest(this.options.req),
         policy: effectiveToolApprovalPolicy,
         agents: topLevelAgents,
@@ -4691,7 +4693,7 @@ class AgentClient extends BaseClient {
           sessionSpend,
           onSkillPrimed: this.options.onSkillPrimed,
           gardenHelp,
-          gardenWebsite: this.gardenWebsite?.tools,
+          gardenWebsite: website?.tools,
           sdkModelHost: this.options.req?.app?.locals?.sdkModelHost,
           sdkFiles: this.options.sdkFiles,
           grantExecution: runGrant,
@@ -4869,7 +4871,7 @@ class AgentClient extends BaseClient {
         // HITL: if the run paused for tool approval, mark the job
         // `requires_action` + emit the prompt and leave the turn unfinalized
         // (the resume route continues it). No-op when the run completed.
-        await this.handleRunInterrupt(run, streamId);
+        await this.handleRunInterrupt(run, streamId, website?.pending);
 
         config.signal = null;
       };
@@ -5577,14 +5579,9 @@ class AgentClient extends BaseClient {
       const activityHandlers =
         activityPhase?.handlers(offsetHandlers) ??
         (activityLabel ? createAssistantPhaseStampingHandlers(offsetHandlers) : offsetHandlers);
-      this.gardenWebsite = createGardenWebsite(
-        process.env,
-        this.options.req.user?.openidId,
-        this.conversationId,
-        gardenWebsite,
-      );
+      const website = this.websiteForRun(gardenWebsite);
       run = await createRun({
-        gardenWebsite: this.gardenWebsite?.tools,
+        gardenWebsite: website?.tools,
         gardenHelp: await createGardenHelpRuntime(this.options.req, db, this.parentMessageId, {
           getStrategyFunctions,
           workspaceSecret: process.env.GARDEN_WORKSPACE_MCP_SERVICE_SECRET,
@@ -5748,7 +5745,7 @@ class AgentClient extends BaseClient {
 
       // The model may pause AGAIN (another tool needs approval, or a follow-up
       // question). Re-arm the same interrupt gate so the cycle can repeat.
-      await this.handleRunInterrupt(run, streamId);
+      await this.handleRunInterrupt(run, streamId, website?.pending);
 
       // Mirror chatCompletion: settle label fills before the filter below can
       // shift part positions out from under an in-flight fill's claimed index.

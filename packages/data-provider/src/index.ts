@@ -1,6 +1,7 @@
 /* config */
 export * from './help';
-export * from './website';
+export * as website from './website';
+export { WEBSITE_PREVIEW, WEBSITE_PREPARE, WEBSITE_SHARE, WEBSITE_PUBLISH } from './website';
 export * from './azure';
 export * from './bedrock';
 export * from './balance';

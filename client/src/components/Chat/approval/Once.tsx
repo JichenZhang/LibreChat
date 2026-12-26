@@ -1,41 +1,49 @@
-import { useEffect } from 'react';
 import { Button } from '@librechat/client';
+import { useComposerOverlay } from '@librechat/chat/react';
+import { HELP_SUBMIT_TOOL, WEBSITE_SHARE } from 'librechat-data-provider';
 import type { Agents } from 'librechat-data-provider';
-import type { ReactNode } from 'react';
 import { useApprovalContext, useResumeSubmit } from '../Messages/Content/ApprovalContext';
+import useHelpMaterial from '../help/Approval';
 import { useLocalize } from '~/hooks';
 
 export default function Once({
+  conversationId,
   pending,
-  title,
-  label,
-  error,
-  children,
+  request,
 }: {
-  pending: Agents.PendingAction & { payload: Agents.ToolApprovalInterruptPayload };
-  title: string;
-  label: string;
-  error: string;
-  children: ReactNode;
+  conversationId: string;
+  pending: Agents.PendingAction;
+  request: Agents.ToolApprovalRequest;
 }) {
+  useComposerOverlay(conversationId, true);
   const localize = useLocalize();
-  const { registerToolCall, unregisterToolCall, setDecision, getStatus } = useApprovalContext();
+  const { setDecision, getStatus } = useApprovalContext();
   const { submitToolApproval } = useResumeSubmit();
-  const request = pending.payload.action_requests[0];
-  useEffect(() => {
-    registerToolCall(pending.actionId, request.tool_call_id);
-    return () => unregisterToolCall(pending.actionId, request.tool_call_id);
-  }, [pending.actionId, request.tool_call_id, registerToolCall, unregisterToolCall]);
-  const status = getStatus(pending.actionId);
+  const { actionId } = pending;
+  const { name, arguments: args, tool_call_id: callId } = request;
+  const status = getStatus(actionId);
   const locked = ['submitting', 'submitted', 'expired'].includes(status);
   const decide = (decision: 'approve' | 'reject') => {
-    setDecision(pending.actionId, request.tool_call_id, {
-      tool_call_id: request.tool_call_id,
-      decision,
-      scope: 'once',
-    });
-    submitToolApproval(pending.actionId);
+    setDecision(actionId, callId, { tool_call_id: callId, decision, scope: 'once' });
+    submitToolApproval(actionId);
   };
+
+  const help = name === HELP_SUBMIT_TOOL;
+  const share = name === WEBSITE_SHARE;
+  const error = localize(help ? 'com_ui_help_unavailable' : 'com_ui_website_unavailable');
+  const material = useHelpMaterial(help ? request : undefined);
+  const title = help
+    ? localize('com_ui_help_submit')
+    : localize(share ? 'com_ui_website_share' : 'com_ui_website_publish');
+  const { version, summary } = typeof args === 'object' && args ? args : {};
+  const website =
+    !help &&
+    pending.conversationId === conversationId &&
+    typeof version === 'string' &&
+    !!version &&
+    typeof summary === 'string' &&
+    !!summary.trim();
+  if (!material && !website) return <p role="alert">{error}</p>;
   return (
     <section
       aria-label={title}
@@ -45,10 +53,20 @@ export default function Once({
         className="min-h-0 flex-1 space-y-3 overflow-y-auto"
         tabIndex={0}
         role="region"
-        aria-label={label}
+        aria-label={localize(help ? 'com_ui_help_material' : 'com_ui_website_changes')}
       >
         <h2 className="text-lg font-semibold">{title}</h2>
-        {children}
+        {material}
+        {website && (
+          <>
+            {share && <p>{localize('com_ui_website_public_notice')}</p>}
+            <p className="break-words whitespace-pre-wrap">{summary}</p>
+            <p className="text-text-secondary break-all">
+              {localize('com_ui_website_version', { 0: version })}
+            </p>
+            <p className="text-text-secondary">{localize('com_ui_website_expiry')}</p>
+          </>
+        )}
       </div>
       {(status === 'error' || status === 'expired') && <p role="alert">{error}</p>}
       <div className="mt-3 flex shrink-0 flex-wrap gap-2">

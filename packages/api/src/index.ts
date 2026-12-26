@@ -2,7 +2,7 @@ export * from './app';
 export * from './help/runtime';
 export * from './help/routes';
 export * from './help/frames';
-export * from './website';
+export { createGardenWebsite, gardenWebsiteView } from './website';
 export * from './acl/accessControlService';
 export * from './acl/insightsPermissions';
 export * from './acl/audit';

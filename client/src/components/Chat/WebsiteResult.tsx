@@ -1,12 +1,6 @@
 import { useMutation } from '@tanstack/react-query';
 import { useMessageContext } from '@librechat/chat/react';
-import {
-  MutationKeys,
-  dataService,
-  websiteLink,
-  websitePreview,
-  WEBSITE_ATTEMPT,
-} from 'librechat-data-provider';
+import { MutationKeys, dataService, website } from 'librechat-data-provider';
 import { useLocalize } from '~/hooks';
 
 export default function WebsiteResult({ output }: { output?: string | null }) {
@@ -23,8 +17,8 @@ export default function WebsiteResult({ output }: { output?: string | null }) {
       let navigated = false;
       try {
         const opening = await dataService.viewGardenWebsite(input);
-        if (opening.status !== 'opening' || !WEBSITE_ATTEMPT.test(opening.attempt)) return false;
-        const url = websitePreview(opening.previewUrl);
+        if (opening.status !== 'opening' || !website.attempt.test(opening.attempt)) return false;
+        const url = website.preview(opening.previewUrl);
         if (!url || tab.closed) return false;
         const page = await fetch(url.origin + '/', {
           credentials: 'omit',
@@ -56,7 +50,7 @@ export default function WebsiteResult({ output }: { output?: string | null }) {
   }
   if (typeof result?.message !== 'string') return null;
   const { status, version, summary } = result;
-  const production = websiteLink(result.productionUrl);
+  const production = website.link(result.productionUrl)?.href;
   return (
     <div className="border-border-light space-y-2 border-y py-3 text-base">
       <div className="flex flex-wrap items-center gap-x-4">

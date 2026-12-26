@@ -12,8 +12,8 @@ import {
 } from 'librechat-data-provider';
 import type { Agents, TReasoningOverride, TToolApprovalPolicy } from 'librechat-data-provider';
 import type { ToolPolicyConfig } from '@librechat/agents';
+import type { PendingWebsiteApproval, WebsiteInterrupt } from '~/website';
 import type { MCPToolAlias } from '~/tools/classification';
-import type { PendingWebsiteApproval } from '~/website';
 
 /**
  * Layered sources that combine into the effective tool-approval policy for a turn.
@@ -455,6 +455,33 @@ export function isToolApprovalPayloadValid(payload: Agents.ToolApprovalInterrupt
   }
 
   return true;
+}
+
+const websiteNames = { share: WEBSITE_SHARE, confirm: WEBSITE_PUBLISH };
+
+/** Both pause and resume must bind the single displayed request to a server ticket. */
+export function matchesWebsiteApproval(
+  payload: Agents.ToolApprovalInterruptPayload,
+  saved?: Agents.PendingAction['gardenWebsite'],
+  conversationId?: string,
+): boolean {
+  const [request] = payload.action_requests;
+  if (!saved) {
+    return !payload.action_requests.some(
+      ({ name }) => name === WEBSITE_SHARE || name === WEBSITE_PUBLISH,
+    );
+  }
+  return (
+    !!saved.ticket &&
+    saved.conversationId === conversationId &&
+    payload.action_requests.length === 1 &&
+    request.name === websiteNames[saved.action] &&
+    request.tool_call_id === saved.callId &&
+    typeof request.arguments === 'object' &&
+    request.arguments?.version === saved.version &&
+    typeof request.arguments.summary === 'string' &&
+    !!request.arguments.summary.trim()
+  );
 }
 
 /** Job-context fields wrapped around a {@link Agents.HumanInterruptPayload}. */
@@ -985,13 +1012,7 @@ export function buildPendingAction(
   rawPayload:
     | Agents.HumanInterruptPayload
     | { type: 'garden_help_copy'; approval: Agents.ToolApprovalInterruptPayload }
-    | {
-        type: 'garden_website';
-        action: 'share' | 'confirm';
-        callId: string;
-        version: string;
-        summary: string;
-      },
+    | WebsiteInterrupt,
   ctx: PendingActionContext,
 ): Agents.PendingAction {
   // The SDK must resume the tool body's interrupt directly. Its generic tool-approval
@@ -1000,18 +1021,10 @@ export function buildPendingAction(
   const website = rawPayload.type === 'garden_website' ? ctx.websiteReview : undefined;
   if (rawPayload.type === 'garden_website') {
     const { action, callId, version, summary } = rawPayload;
-    const saved = website?.approval;
-    if (
-      !saved?.ticket ||
-      saved.action !== action ||
-      saved.callId !== callId ||
-      saved.version !== version ||
-      saved.conversationId !== ctx.conversationId ||
-      !summary?.trim()
-    ) {
+    if (!website || website.approval.action !== action || website.summary !== summary) {
       throw new Error('Invalid website approval');
     }
-    const name = action === 'share' ? WEBSITE_SHARE : WEBSITE_PUBLISH;
+    const name = websiteNames[action];
     payload = {
       type: 'tool_approval',
       action_requests: [{ name, tool_call_id: callId, arguments: { version, summary } }],
@@ -1021,12 +1034,6 @@ export function buildPendingAction(
     };
   } else {
     payload = rawPayload.type === 'garden_help_copy' ? rawPayload.approval : rawPayload;
-    if (
-      payload.type === 'tool_approval' &&
-      payload.action_requests.some(({ name }) => name === WEBSITE_PUBLISH || name === WEBSITE_SHARE)
-    ) {
-      throw new Error('Website approval requires a server ticket');
-    }
   }
   if (
     rawPayload.type === 'garden_help_copy' &&
@@ -1035,7 +1042,11 @@ export function buildPendingAction(
       payload.action_requests[0].name !== HELP_SUBMIT_TOOL)
   )
     throw new Error('Invalid Help copy payload');
-  if (payload.type === 'tool_approval' && !isToolApprovalPayloadValid(payload)) {
+  if (
+    payload.type === 'tool_approval' &&
+    (!isToolApprovalPayloadValid(payload) ||
+      !matchesWebsiteApproval(payload, website?.approval, ctx.conversationId))
+  ) {
     throw new Error('Invalid tool approval payload');
   }
   const createdAt = Date.now();

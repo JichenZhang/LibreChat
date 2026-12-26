@@ -1,30 +1,21 @@
 import { useMemo } from 'react';
-import type { Agents, HelpPackage, HelpSeal } from 'librechat-data-provider';
+import type { Agents, HelpPackage } from 'librechat-data-provider';
 import { useLocalize } from '~/hooks';
-import Once from '../approval/Once';
 
-export default function HelpApproval({
-  pending,
-}: {
-  pending: Agents.PendingAction & { payload: Agents.ToolApprovalInterruptPayload };
-}) {
+export default function useHelpMaterial(request?: Agents.ToolApprovalRequest) {
   const localize = useLocalize();
-  const request = pending.payload.action_requests[0];
   const parsed = useMemo(() => {
+    const args = request?.arguments;
+    if (typeof args !== 'object' || typeof args?.package_json !== 'string') return null;
     try {
-      return JSON.parse((request.arguments as unknown as HelpSeal).package_json) as HelpPackage;
+      return JSON.parse(args.package_json) as HelpPackage;
     } catch {
       return null;
     }
   }, [request]);
-  if (!parsed) return <p role="alert">{localize('com_ui_help_unavailable')}</p>;
+  if (!parsed) return null;
   return (
-    <Once
-      pending={pending}
-      title={localize('com_ui_help_submit')}
-      label={localize('com_ui_help_material')}
-      error={localize('com_ui_help_unavailable')}
-    >
+    <>
       <p>{localize('com_ui_help_shared')}</p>
       <h3 className="font-semibold">{parsed.shared.title}</h3>
       <p className="whitespace-pre-wrap">{parsed.shared.description}</p>
@@ -69,6 +60,6 @@ export default function HelpApproval({
         ))}
       </details>
       <p>{localize('com_ui_help_independent')}</p>
-    </Once>
+    </>
   );
 }

@@ -1943,6 +1943,7 @@ const ResumeAgentController = async (req, res, next, initializeClient, addTitle)
       const resumeClient = () =>
         client.resumeCompletion({
           resumeValue: mapped.resumeValue,
+          gardenWebsite: pendingAction.gardenWebsite,
           sessionSendApproval: sessionSendApprovalEvidence(
             pendingAction.payload,
             req.body.decisions,

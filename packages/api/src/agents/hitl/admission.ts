@@ -669,15 +669,17 @@ export async function resolveScheduledPause({
  */
 export function agentRunUsesCheckpointer({
   gardenHelp = false,
+  gardenWebsite = false,
   policy,
   agents,
   askUserQuestionAdminDisabled = false,
 }: Pick<
   ToolApprovalAdmissionInput,
   'policy' | 'agents' | 'askUserQuestionAdminDisabled' | 'gardenHelp'
->): boolean {
+> & { gardenWebsite?: boolean }): boolean {
   return (
     gardenHelp ||
+    gardenWebsite ||
     isHITLEnabled(policy) ||
     (!askUserQuestionAdminDisabled &&
       agents.some((agent) => agent != null && agentHasTool(agent, ASK_USER_QUESTION_TOOL_NAME)))

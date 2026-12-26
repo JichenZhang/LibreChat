@@ -3539,5 +3539,15 @@
   "com_ui_help_chat_source": "已选择的聊天背景",
   "com_ui_help_document_source": "帮助文档",
   "com_ui_help_source_record": "原文与版本信息",
-  "com_ui_help_tools_options": "工具选项"
+  "com_ui_help_tools_options": "工具选项",
+  "com_ui_website_view": "查看修改后的官网 · {{0}}",
+  "com_ui_website_compare": "对比当前正式官网",
+  "com_ui_website_view_failed": "未能核实这次查看。请允许弹窗，查询当前版本后重新打开预览。",
+  "com_ui_website_expiry": "确认卡最多有效 10 分钟。过期后请查询官网状态，重新生成确认卡。",
+  "com_ui_website_publish": "确认发布这一版",
+  "com_ui_website_share": "允许生成公网预览",
+  "com_ui_website_public_notice": "拿到链接的人都能看到以下素材和后续改稿。本次仅授权公开预览，正式发布还要另行确认。",
+  "com_ui_website_changes": "本次官网修改",
+  "com_ui_website_version": "版本 {{0}}",
+  "com_ui_website_unavailable": "请在原对话查询官网状态，必要时重新生成确认卡。"
 }

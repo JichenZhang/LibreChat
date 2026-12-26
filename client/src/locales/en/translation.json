@@ -5901,5 +5901,15 @@
   "com_ui_help_not_saved": "This copy was not saved. Continue in chat to update the preview and approve the revised materials.",
   "com_ui_help_download": "Review this exact attachment",
   "com_ui_help_name": "Garden Help",
-  "com_ui_help_expand": "Expand"
+  "com_ui_help_expand": "Expand",
+  "com_ui_website_view": "View website changes · {{0}}",
+  "com_ui_website_compare": "Compare with the live website",
+  "com_ui_website_view_failed": "Could not verify this visit. Allow pop-ups, check the current version in chat and reopen the preview.",
+  "com_ui_website_expiry": "This card is valid for up to 10 minutes. After it expires, check the website status and request a new card.",
+  "com_ui_website_publish": "Publish this version",
+  "com_ui_website_share": "Allow public preview",
+  "com_ui_website_public_notice": "Anyone with the link can see these materials and later revisions. This approval only creates a public preview. Publishing requires a separate confirmation.",
+  "com_ui_website_changes": "Website changes",
+  "com_ui_website_version": "Version {{0}}",
+  "com_ui_website_unavailable": "Check the website status in the original chat and request a new card if needed."
 }

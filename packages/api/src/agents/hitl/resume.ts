@@ -1,6 +1,11 @@
 import { createHash } from 'node:crypto';
 import { GraphEvents } from '@librechat/agents';
-import { HELP_PACKAGE_MAX_BYTES, HELP_SUBMIT_TOOL } from 'librechat-data-provider';
+import {
+  HELP_PACKAGE_MAX_BYTES,
+  HELP_SUBMIT_TOOL,
+  WEBSITE_PUBLISH,
+  WEBSITE_SHARE,
+} from 'librechat-data-provider';
 import type {
   ToolApprovalDecision,
   ToolApprovalDecisionMap,
@@ -402,7 +407,7 @@ export function findIncompleteDecisions(
 export function resolveToolApprovalResume(
   payload: Agents.ToolApprovalInterruptPayload,
   resolutions: readonly Agents.ToolApprovalResolution[],
-  pending?: Pick<Agents.PendingAction, 'actionId'>,
+  pending?: Pick<Agents.PendingAction, 'actionId' | 'gardenWebsite' | 'conversationId'>,
 ):
   | { resumeValue: ToolApprovalDecisionMap }
   | { status: 400; error: string; undecided?: string[]; incomplete?: string[] }
@@ -430,6 +435,35 @@ export function resolveToolApprovalResume(
     };
   }
   const resumeValue = mapToolApprovalResolutions(resolutions);
+  if (
+    pending?.gardenWebsite ||
+    payload.action_requests.some(({ name }) => name === WEBSITE_PUBLISH || name === WEBSITE_SHARE)
+  ) {
+    const saved = pending?.gardenWebsite;
+    const request = payload.action_requests[0];
+    const choice = resolutions[0];
+    if (
+      !saved?.ticket ||
+      !pending?.actionId ||
+      saved.conversationId !== pending.conversationId ||
+      payload.action_requests.length !== 1 ||
+      request.name !== (saved.action === 'share' ? WEBSITE_SHARE : WEBSITE_PUBLISH) ||
+      saved.callId !== request.tool_call_id ||
+      typeof request.arguments !== 'object' ||
+      saved.version !== request.arguments?.version ||
+      (choice.decision !== 'approve' && choice.decision !== 'reject') ||
+      (choice.scope != null && choice.scope !== 'once') ||
+      choice.editedArguments != null ||
+      choice.responseText != null
+    ) {
+      return {
+        status: 403,
+        error: 'Website changes require a fixed one-time approval',
+        disallowed: resolutions.map((item) => item.tool_call_id),
+      };
+    }
+    return { resumeValue };
+  }
   for (const request of payload.action_requests) {
     if (request.name !== HELP_SUBMIT_TOOL) continue;
     const resolution = resolutions.find((r) => r.tool_call_id === request.tool_call_id);

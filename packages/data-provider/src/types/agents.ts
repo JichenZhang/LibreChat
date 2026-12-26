@@ -658,6 +658,15 @@ export namespace Agents {
      * no longer reconstruct the ephemeral config — still rebuilds the same agent/graph.
      */
     resumeContext?: Record<string, unknown>;
+    /** Server-only Garden approval. Never include the ticket in a tool result or client payload. */
+    gardenWebsite?: {
+      action: 'share' | 'confirm';
+      subject: string;
+      conversationId: string;
+      callId: string;
+      version: string;
+      ticket: string;
+    };
     /** Server-only identities of the initialized participants bound to this pause. */
     resumeAgentIds?: string[];
     /**

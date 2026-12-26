@@ -10,6 +10,7 @@ import useAskAnswerMode from '~/hooks/Input/useAskAnswerMode';
 import { useChatApprovalHost } from './ApprovalContext';
 import { setAppApprovalHooks } from './Parts/slots';
 import HelpReceiptView from '../../help/Receipt';
+import WebsiteResult from '../../WebsiteResult';
 import './toolCallSlots';
 
 /** A paused question or tool call resumes through the chat's approval host, and a question can
@@ -30,6 +31,9 @@ export const renderers: PartRenderers = extendPartRenderers({
   matchToolInfo: clickHouseToolInfo(),
   tools: {
     help_submit_feedback: ({ toolCall }) => <HelpReceipt output={toolCall.output ?? undefined} />,
+    garden_website_preview: ({ toolCall }) => <WebsiteResult output={toolCall.output} />,
+    garden_website_status: ({ toolCall }) => <WebsiteResult output={toolCall.output} />,
+    garden_website_prepare: ({ toolCall }) => <WebsiteResult output={toolCall.output} />,
   },
 });
 

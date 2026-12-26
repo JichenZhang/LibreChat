@@ -15,6 +15,8 @@ import {
 import {
   hasActivePiiPatterns,
   KnownEndpoints,
+  WEBSITE_PREPARE,
+  WEBSITE_PREVIEW,
   EModelEndpoint,
   ReasoningEffort,
   MAX_SUBAGENT_DEPTH,
@@ -2757,6 +2759,7 @@ function resolveRunTraceContext({
 
 export async function createRun({
   gardenHelp,
+  gardenWebsite,
   agentUsage,
   runId,
   signal,
@@ -2825,6 +2828,7 @@ export async function createRun({
   eagerToolExecution = true,
 }: {
   gardenHelp?: import('~/help/runtime').GardenHelpRuntime;
+  gardenWebsite?: GenericTool[];
   agents: RunAgent[];
   signal: AbortSignal;
   runId?: string;
@@ -3216,7 +3220,7 @@ export async function createRun({
     return pressure;
   };
   const root = agents[0];
-  const sessionTools =
+  const interactiveChat =
     !gardenHelp &&
     hitlCapable &&
     approvalCard &&
@@ -3225,17 +3229,21 @@ export async function createRun({
     !granted &&
     grantExecution == null &&
     !eventActorCheckpointing &&
-    registration == null &&
-    appConfig?.endpoints?.agents?.toolApproval?.enabled !== false
+    registration == null;
+  const hasTool = (name: string) =>
+    root.toolRegistry?.has(name) ||
+    root.toolDefinitions?.some((def) => def.name === name) ||
+    root.tools?.some((tool) => tool?.name === name);
+  const websiteTools =
+    interactiveChat && gardenWebsite && !gardenWebsite.some(({ name }) => hasTool(name))
+      ? gardenWebsite
+      : undefined;
+  const sessionTools =
+    interactiveChat && appConfig?.endpoints?.agents?.toolApproval?.enabled !== false
       ? [sessionSend, sessionStart].flatMap((entry) => {
           if (!entry || entry.agentId !== root.id) return [];
           const name = entry.name ?? SEND_MESSAGE;
-          if (
-            root.toolRegistry?.has(name) ||
-            root.toolDefinitions?.some((def) => def.name === name) ||
-            root.tools?.some((tool) => tool?.name === name)
-          )
-            return [];
+          if (hasTool(name)) return [];
           return [{ entry, ...entry.forRun(sessionSendApproval) }];
         })
       : [];
@@ -3679,6 +3687,9 @@ export async function createRun({
     }
     if (!isSubagent && agent === root && sessionTools.length > 0) {
       graphTools = [...(graphTools ?? []), ...sessionTools.map(({ tool }) => tool)];
+    }
+    if (!isSubagent && agent === root && websiteTools) {
+      graphTools = [...(graphTools ?? []), ...websiteTools];
     }
     // Help owns the complete tool list, including any tools added by the host above.
     if (gardenHelp && !isSubagent) {
@@ -4138,7 +4149,13 @@ export async function createRun({
     });
   }
 
-  if (hitl || asksUserQuestions || (gardenHelp && hitlCapable) || eventActorCheckpointing) {
+  if (
+    hitl ||
+    asksUserQuestions ||
+    (gardenHelp && hitlCapable) ||
+    websiteTools ||
+    eventActorCheckpointing
+  ) {
     const checkpointer = await getAgentCheckpointer(
       agentsEndpointConfig?.checkpointer,
       conversationId ?? requestBody?.conversationId,
@@ -4234,6 +4251,8 @@ export async function createRun({
     };
   }
   const runConfig = {
+    // Pause before a direct sibling can run twice across a checkpoint replay.
+    ...(websiteTools && { interruptingToolNames: [WEBSITE_PREPARE, WEBSITE_PREVIEW] }),
     claimQueuedCompaction,
     runId: resolvedRunId,
     graphConfig,
@@ -4275,6 +4294,7 @@ export async function createRun({
         ASK_USER_QUESTION_TOOL_NAME,
         'help_submit_feedback',
         'help_read_earlier',
+        ...(websiteTools?.map(({ name }) => name) ?? []),
         ...ARTIFACT_WRITE_TOOL_NAMES,
         /** It asks the person's client, which a speculative call must not. */
         INSPECT_ARTIFACT,

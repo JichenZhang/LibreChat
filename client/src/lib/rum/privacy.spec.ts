@@ -358,6 +358,8 @@ it('checks header names before URL redaction and preserves ordinary attributes',
 });
 
 it.each([
+  '/api/garden/website/view',
+  '/app/api/garden/website/view/',
   '/api/auth/login',
   '/api/auth/register',
   '/api/auth/refresh',

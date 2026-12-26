@@ -11,6 +11,7 @@ import { tool } from '@librechat/agents/langchain/tools';
 import type { LCTool, SubagentExecutionContext } from '@librechat/agents';
 import type { StructuredToolInterface } from '@librechat/agents/langchain/tools';
 import type { RunFileSession } from './session';
+import { createGardenWebsite } from '../../website';
 import * as runtime from './runtime';
 import { createRun } from '../run';
 
@@ -132,6 +133,7 @@ async function create(
     ...options,
   });
   return (Run.create as jest.Mock).mock.calls[0][0] as {
+    interruptingToolNames?: string[];
     subagentContext?: Pick<RunFileSession, 'prepare' | 'complete'>;
     subagentTasks?: Parameters<typeof createRun>[0]['subagentTasks'];
     graphConfig: {
@@ -149,6 +151,7 @@ describe('run file SDK bridge', () => {
       hitlCapable: true,
       approvalCard: true,
       gardenHelp: { instructions: 'Help', tools: [{ name: 'help_submit_feedback' }] },
+      gardenWebsite: [{ name: 'garden_website_prepare' }],
       watch: { agentId: 'parent', tools: [{ name: 'watch' }] },
       sessionReads: { agentId: 'parent', tools: [{ name: 'list_sessions' }] },
       appConfig: { endpoints: { agents: { sessionReads: true } } },
@@ -157,6 +160,30 @@ describe('run file SDK bridge', () => {
     expect(config.graphConfig.agents[0].graphTools?.map(({ name }) => name)).toEqual([
       'help_submit_feedback',
     ]);
+  });
+
+  it.each([
+    { hitlCapable: true, approvalCard: true, enabled: true },
+    { hitlCapable: false, approvalCard: true, enabled: false },
+    { hitlCapable: true, approvalCard: false, enabled: false },
+    { hitlCapable: true, approvalCard: true, isTemporary: true, enabled: false },
+  ])('only interactive work chats get the website tools %j', async ({ enabled, ...options }) => {
+    const config = await create(makeSession(false), [agent('parent')], {
+      ...options,
+      gardenWebsite: createGardenWebsite(
+        { GARDEN_WEBSITE_URL: 'https://internal.example.org', GARDEN_WEBSITE_TOKEN: 'test' },
+        'casdoor-lily',
+        'c0fa0f25-b179-47d6-8ca1-031cb5da8ab1',
+      )!.tools,
+      appConfig: { endpoints: { agents: { toolApproval: { enabled: false } } } } as Parameters<
+        typeof createRun
+      >[0]['appConfig'],
+    });
+    const names = config.graphConfig.agents[0].graphTools?.map(({ name }) => name) ?? [];
+    expect(names.includes('garden_website_prepare')).toBe(enabled);
+    expect(config.interruptingToolNames).toEqual(
+      enabled ? ['garden_website_prepare', 'garden_website_preview'] : undefined,
+    );
   });
 
   it('registers callable tools on parent and explicit children only for an active session', async () => {

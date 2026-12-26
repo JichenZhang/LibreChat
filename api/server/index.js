@@ -32,6 +32,7 @@ const {
   protectSearchTelemetry,
   applyCspNonce,
   applyGardenHelpFrameHeaders,
+  gardenWebsiteView,
   createCspPolicy,
   shellCacheHeaders,
   escapeHtmlAttribute,
@@ -114,7 +115,9 @@ const {
   closeFavorites,
   listAllConfigs,
   recordAuditEntry,
+  ownsHelpWork,
 } = require('~/models');
+const requireJwtAuth = require('./middleware/requireJwtAuth');
 const initializeOAuthReconnectManager = require('./services/initializeOAuthReconnectManager');
 const { capabilityContextMiddleware } = require('./middleware/roles/capabilities');
 const createValidateImageRequest = require('./middleware/validateImageRequest');
@@ -605,6 +608,11 @@ const startServer = async () => {
   app.use('/api/config', preAuthTenantMiddleware, optionalJwtAuth, routes.config);
   app.use('/api/garden/workspace', routes.gardenWorkspace);
   app.use('/api/garden/help', routes.gardenHelp);
+  app.post(
+    '/api/garden/website/view',
+    requireJwtAuth,
+    gardenWebsiteView({ ownsHelpWork }, process.env),
+  );
   app.use('/api/files', await routes.files.initialize());
   mountImages(
     app,

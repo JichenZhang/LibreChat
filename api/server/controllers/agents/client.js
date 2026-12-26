@@ -7,6 +7,7 @@ const { getBufferString, HumanMessage } = require('@librechat/agents/langchain/m
 const {
   createRun,
   createGardenHelpRuntime,
+  createGardenWebsite,
   helpResumeSources,
   isGardenHelpRequest,
   isEnabled,
@@ -4050,6 +4051,7 @@ class AgentClient extends BaseClient {
     const pendingAction = buildPendingAction(
       describeRememberedToolApprovals(interruptPayload, toolApprovalBindings, run),
       {
+        websiteReview: this.gardenWebsite?.pending,
         streamId,
         conversationId: this.conversationId,
         // runId mirrors the LangGraph checkpoint namespace when the SDK provides it
@@ -4243,6 +4245,11 @@ class AgentClient extends BaseClient {
         ...(skillLearning?.admission ?? []),
       ];
       const askUserQuestionAdminDisabled = isAskUserQuestionAdminDisabled(appConfig);
+      this.gardenWebsite = createGardenWebsite(
+        process.env,
+        this.options.req.user?.openidId,
+        this.conversationId,
+      );
       const runCanPause = canAgentGraphPause({
         gardenHelp: isGardenHelpRequest(this.options.req),
         policy: effectiveToolApprovalPolicy,
@@ -4262,6 +4269,7 @@ class AgentClient extends BaseClient {
         ),
       });
       const runUsesCheckpointer = agentRunUsesCheckpointer({
+        gardenWebsite: !!this.gardenWebsite && showsApprovalCard(this.options.req),
         gardenHelp: isGardenHelpRequest(this.options.req),
         policy: effectiveToolApprovalPolicy,
         agents: topLevelAgents,
@@ -4683,6 +4691,7 @@ class AgentClient extends BaseClient {
           sessionSpend,
           onSkillPrimed: this.options.onSkillPrimed,
           gardenHelp,
+          gardenWebsite: this.gardenWebsite?.tools,
           sdkModelHost: this.options.req?.app?.locals?.sdkModelHost,
           sdkFiles: this.options.sdkFiles,
           grantExecution: runGrant,
@@ -5118,6 +5127,7 @@ class AgentClient extends BaseClient {
    */
   async resumeCompletion({
     resumeValue,
+    gardenWebsite,
     reviewedToolApprovals,
     sessionSendApproval,
     seedContent = [],
@@ -5567,7 +5577,14 @@ class AgentClient extends BaseClient {
       const activityHandlers =
         activityPhase?.handlers(offsetHandlers) ??
         (activityLabel ? createAssistantPhaseStampingHandlers(offsetHandlers) : offsetHandlers);
+      this.gardenWebsite = createGardenWebsite(
+        process.env,
+        this.options.req.user?.openidId,
+        this.conversationId,
+        gardenWebsite,
+      );
       run = await createRun({
+        gardenWebsite: this.gardenWebsite?.tools,
         gardenHelp: await createGardenHelpRuntime(this.options.req, db, this.parentMessageId, {
           getStrategyFunctions,
           workspaceSecret: process.env.GARDEN_WORKSPACE_MCP_SERVICE_SECRET,

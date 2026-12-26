@@ -151,6 +151,14 @@ import request from './request';
 import * as s from './schemas';
 import * as r from './roles';
 
+export function viewGardenWebsite(input: {
+  conversationId: string;
+  version: string;
+  opened?: string;
+}): Promise<{ status: 'opening'; previewUrl: string; attempt: string } | { status: 'viewed' }> {
+  return request.post(endpoints.gardenWebsiteView(), input, { _retry: true });
+}
+
 export async function proposeHandoff(draft: HandoffDraft): Promise<HandoffProposal> {
   return handoffProposalSchema.parse(await request.post(endpoints.handoffProposals(), draft));
 }

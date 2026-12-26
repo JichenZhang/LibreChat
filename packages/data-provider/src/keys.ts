@@ -215,6 +215,7 @@ export const DynamicQueryKeys = {
 } as const;
 
 export enum MutationKeys {
+  gardenWebsiteView = 'gardenWebsiteView',
   publishListing = 'publishListing',
   publishListingVersion = 'publishListingVersion',
   moderateListing = 'moderateListing',

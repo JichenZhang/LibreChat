@@ -4,6 +4,8 @@ import {
   Constants,
   ContentTypes,
   ToolCallTypes,
+  WEBSITE_PREPARE,
+  WEBSITE_PREVIEW,
   WORKSPACE_INTERRUPTED_NOTICE,
   WORKSPACE_QUARANTINED_NOTICE,
   isActionTool,
@@ -537,7 +539,8 @@ const wrapTool = (
     </ToolPreparation>
   );
   const approval = getPendingToolApproval(toolCall);
-  if (approval == null) {
+  // The composer owns the website summary and its one-time publish/cancel controls.
+  if (approval == null || toolCall.name === WEBSITE_PREPARE || toolCall.name === WEBSITE_PREVIEW) {
     return framed;
   }
   return (

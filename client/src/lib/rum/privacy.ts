@@ -37,6 +37,8 @@ const PRODUCT_HEADERS = new Set(
 );
 const BODY_SPAN_ATTRIBUTE = /^http\.(?:request|response)\.body$/i;
 const CREDENTIAL_ROUTES = [
+  // Both the preview response and its receipt carry a one-time attempt.
+  /\/api\/garden\/website\/view\/?$/i,
   /\/api\/schedules\/runs\/[^/]+\/(?:pause|stop|stream)\/?$/i,
   // Private fixed-run replay carries owner-only text even with network body capture enabled.
   /\/api\/agents\/chat\/fixed\/dispatch\/?$/i,

@@ -83,6 +83,7 @@ const buildQuery = (params: Record<string, unknown>): string => {
 };
 
 export const health = () => `${BASE_URL}/health`;
+export const gardenWebsiteView = () => `${BASE_URL}/api/garden/website/view`;
 export const user = () => `${BASE_URL}/api/user`;
 export const userName = () => `${user()}/name`;
 export const userPreferences = () => `${user()}/preferences`;

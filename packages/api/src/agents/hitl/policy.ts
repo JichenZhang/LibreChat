@@ -2,6 +2,8 @@ import { randomUUID, createHash } from 'crypto';
 import {
   Constants,
   HELP_SUBMIT_TOOL,
+  WEBSITE_PUBLISH,
+  WEBSITE_SHARE,
   openAIBaseSchema,
   googleBaseSchema,
   anthropicBaseSchema,
@@ -11,6 +13,7 @@ import {
 import type { Agents, TReasoningOverride, TToolApprovalPolicy } from 'librechat-data-provider';
 import type { ToolPolicyConfig } from '@librechat/agents';
 import type { MCPToolAlias } from '~/tools/classification';
+import type { PendingWebsiteApproval } from '~/website';
 
 /**
  * Layered sources that combine into the effective tool-approval policy for a turn.
@@ -457,6 +460,7 @@ export function isToolApprovalPayloadValid(payload: Agents.ToolApprovalInterrupt
 /** Job-context fields wrapped around a {@link Agents.HumanInterruptPayload}. */
 export interface PendingActionContext {
   streamId: string;
+  websiteReview?: PendingWebsiteApproval;
   conversationId?: string;
   /** Stable per-turn identifier (e.g. responseMessageId or LangGraph checkpoint_ns). */
   runId?: string;
@@ -980,12 +984,50 @@ export function computeLegacyAgentRequestFingerprint(
 export function buildPendingAction(
   rawPayload:
     | Agents.HumanInterruptPayload
-    | { type: 'garden_help_copy'; approval: Agents.ToolApprovalInterruptPayload },
+    | { type: 'garden_help_copy'; approval: Agents.ToolApprovalInterruptPayload }
+    | {
+        type: 'garden_website';
+        action: 'share' | 'confirm';
+        callId: string;
+        version: string;
+        summary: string;
+      },
   ctx: PendingActionContext,
 ): Agents.PendingAction {
   // The SDK must resume the tool body's interrupt directly. Its generic tool-approval
   // replay would otherwise replace original tool arguments with our sealed package.
-  const payload = rawPayload.type === 'garden_help_copy' ? rawPayload.approval : rawPayload;
+  let payload: Agents.HumanInterruptPayload;
+  const website = rawPayload.type === 'garden_website' ? ctx.websiteReview : undefined;
+  if (rawPayload.type === 'garden_website') {
+    const { action, callId, version, summary } = rawPayload;
+    const saved = website?.approval;
+    if (
+      !saved?.ticket ||
+      saved.action !== action ||
+      saved.callId !== callId ||
+      saved.version !== version ||
+      saved.conversationId !== ctx.conversationId ||
+      !summary?.trim()
+    ) {
+      throw new Error('Invalid website approval');
+    }
+    const name = action === 'share' ? WEBSITE_SHARE : WEBSITE_PUBLISH;
+    payload = {
+      type: 'tool_approval',
+      action_requests: [{ name, tool_call_id: callId, arguments: { version, summary } }],
+      review_configs: [
+        { action_name: name, tool_call_id: callId, allowed_decisions: ['approve', 'reject'] },
+      ],
+    };
+  } else {
+    payload = rawPayload.type === 'garden_help_copy' ? rawPayload.approval : rawPayload;
+    if (
+      payload.type === 'tool_approval' &&
+      payload.action_requests.some(({ name }) => name === WEBSITE_PUBLISH || name === WEBSITE_SHARE)
+    ) {
+      throw new Error('Website approval requires a server ticket');
+    }
+  }
   if (
     rawPayload.type === 'garden_help_copy' &&
     (payload.type !== 'tool_approval' ||
@@ -1016,8 +1058,10 @@ export function buildPendingAction(
         ? finiteAbsoluteExpiresAt
         : Math.min(ttlExpiresAt, finiteAbsoluteExpiresAt);
   }
+  if (website) expiresAt = Math.min(expiresAt ?? Infinity, website.expiresAt);
   return {
     actionId: ctx.actionId ?? randomUUID(),
+    ...(website && { gardenWebsite: website.approval }),
     streamId: ctx.streamId,
     conversationId: ctx.conversationId,
     runId: ctx.runId,
@@ -1051,6 +1095,7 @@ export function toClientPendingAction(
   }
   const {
     projectContextKey: _projectContextKey,
+    gardenWebsite: _gardenWebsite,
     requestFingerprint: _requestFingerprint,
     requestFingerprintV2: _requestFingerprintV2,
     resumeContext,

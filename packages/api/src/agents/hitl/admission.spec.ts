@@ -195,6 +195,12 @@ describe('canAgentGraphPause', () => {
 });
 
 describe('agentRunUsesCheckpointer', () => {
+  test('website review uses checkpoints without changing scheduled pause admission', () => {
+    const run = { policy: undefined, agents: [], gardenWebsite: true };
+    expect(agentRunUsesCheckpointer(run)).toBe(true);
+    expect(canAgentGraphPause(run)).toBe(false);
+  });
+
   test('tracks checkpointer attachment independently from current pause capability', () => {
     const policy = { enabled: true, mode: 'bypass' as const };
     const agents = [{ tools: ['read_file'] }];

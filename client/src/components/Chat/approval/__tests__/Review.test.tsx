@@ -48,6 +48,7 @@ jest.mock('~/hooks', () => ({
       com_ui_proposed_command: 'Proposed command',
       com_ui_decisions_selected: `${values?.[0]} of ${values?.[1]} decisions selected`,
       com_ui_approve: 'Approve',
+      com_ui_website_version: `Version ${values?.[0]}`,
       com_ui_reject: 'Reject',
       com_ui_continue: 'Continue',
       com_ui_collapse: 'Collapse',
@@ -194,6 +195,62 @@ describe('app composer review panel', () => {
       expect.any(Object),
     );
     expect(store.get(pendingApprovalActionFamily('conversation-1'))).toBe(pendingAction);
+  });
+  test.each([
+    ['garden_website_publish', 'com_ui_website_publish', 'approve'],
+    ['garden_website_publish', 'com_ui_cancel', 'reject'],
+    ['garden_website_share', 'com_ui_website_share', 'approve'],
+    ['garden_website_share', 'com_ui_cancel', 'reject'],
+  ])('the %s card sends only one %s for the displayed revision', async (name, button, decision) => {
+    const store = createStore();
+    const pending: Agents.PendingAction = {
+      ...pendingAction,
+      payload: {
+        type: 'tool_approval',
+        action_requests: [
+          {
+            name,
+            tool_call_id: 'call',
+            arguments: { version: 'v4', summary: 'Replace logo' },
+          },
+        ],
+        review_configs: [
+          { action_name: name, tool_call_id: 'call', allowed_decisions: ['approve', 'reject'] },
+        ],
+      },
+    };
+    store.set(pendingApprovalActionFamily('conversation-1'), pending);
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <RecoilRoot>
+          <JotaiProvider store={store}>
+            <ChatSettingsContext.Provider value={{ ...defaultChatSettings, getEphemeralAgent }}>
+              <ChatContext.Provider value={chatContextValue}>
+                <ApprovalProvider pendingAction={pending}>
+                  <PendingToolApprovalPanel conversationId="conversation-1" />
+                </ApprovalProvider>
+              </ChatContext.Provider>
+            </ChatSettingsContext.Provider>
+          </JotaiProvider>
+        </RecoilRoot>
+      </QueryClientProvider>,
+    );
+    expect(screen.getByText('Replace logo')).toBeVisible();
+    expect(screen.getByText('Version v4')).toBeVisible();
+    if (name === 'garden_website_share') {
+      expect(screen.getByText('com_ui_website_public_notice')).toBeVisible();
+      expect(screen.queryByText('com_ui_website_publish')).toBeNull();
+    }
+    expect(screen.getAllByRole('button')).toHaveLength(2);
+    const submit = screen.getByRole('button', { name: button });
+    fireEvent.click(submit);
+    fireEvent.click(submit);
+    expect(mockApprovalMutate).toHaveBeenCalledTimes(1);
+    expect(mockApprovalMutate.mock.calls[0][0]).toMatchObject({
+      conversationId: 'conversation-1',
+      actionId: pending.actionId,
+      decisions: [{ tool_call_id: 'call', decision, scope: 'once' }],
+    });
   });
   test('Continue sends the whole batch with the conversation fields through the app host', async () => {
     const jotaiStore = createStore();

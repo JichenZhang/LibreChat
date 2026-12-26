@@ -1,5 +1,6 @@
 import { memo, useCallback } from 'react';
 import { useAtomValue } from 'jotai';
+import { HELP_SUBMIT_TOOL, WEBSITE_PUBLISH, WEBSITE_SHARE } from 'librechat-data-provider';
 import {
   ApprovalResumeHostProvider,
   pendingApprovalActionFamily,
@@ -16,6 +17,7 @@ import type { RefObject } from 'react';
 import { useChatApprovalHost } from '~/components/Chat/Messages/Content/ApprovalContext';
 import HelpApproval from '../help/Approval';
 import { useLocalize } from '~/hooks';
+import Once from './Once';
 
 /**
  * The app's review panel: package chrome, with this app's decision controls in each card. The
@@ -33,17 +35,19 @@ export const PendingToolApprovalPanel = memo(function PendingToolApprovalPanel({
   const localize = useLocalize();
   const host = useChatApprovalHost();
   const pending = useAtomValue(pendingApprovalActionFamily(conversationId));
-  const helpApproval =
+  const fixedApproval =
     pending?.payload.type === 'tool_approval' &&
     pending.payload.action_requests.length === 1 &&
-    pending.payload.action_requests[0].name === 'help_submit_feedback';
+    [HELP_SUBMIT_TOOL, WEBSITE_PUBLISH, WEBSITE_SHARE].includes(
+      pending.payload.action_requests[0].name,
+    );
   const renderRequest = useCallback(
     (props: ApprovalRequestRenderProps) => <ToolApproval {...props} surface="composer" />,
     [],
   );
-  if (helpApproval) {
+  if (fixedApproval) {
     return (
-      <HelpReview
+      <FixedReview
         conversationId={conversationId}
         pending={pending as Agents.PendingAction & { payload: Agents.ToolApprovalInterruptPayload }}
       />
@@ -62,7 +66,7 @@ export const PendingToolApprovalPanel = memo(function PendingToolApprovalPanel({
   );
 });
 
-function HelpReview({
+function FixedReview({
   conversationId,
   pending,
 }: {
@@ -70,7 +74,37 @@ function HelpReview({
   pending: Agents.PendingAction & { payload: Agents.ToolApprovalInterruptPayload };
 }) {
   useComposerOverlay(conversationId, true);
-  return <HelpApproval pending={pending} />;
+  const localize = useLocalize();
+  const request = pending.payload.action_requests[0];
+  if (request.name === HELP_SUBMIT_TOOL) return <HelpApproval pending={pending} />;
+  const share = request.name === WEBSITE_SHARE;
+  const args = request.arguments;
+  const error = localize('com_ui_website_unavailable');
+  if (
+    pending.conversationId !== conversationId ||
+    typeof args !== 'object' ||
+    typeof args?.version !== 'string' ||
+    !args.version ||
+    typeof args.summary !== 'string' ||
+    !args.summary.trim()
+  ) {
+    return <p role="alert">{error}</p>;
+  }
+  return (
+    <Once
+      pending={pending}
+      title={localize(share ? 'com_ui_website_share' : 'com_ui_website_publish')}
+      label={localize('com_ui_website_changes')}
+      error={error}
+    >
+      {share && <p>{localize('com_ui_website_public_notice')}</p>}
+      <p className="break-words whitespace-pre-wrap">{args.summary}</p>
+      <p className="text-text-secondary break-all">
+        {localize('com_ui_website_version', { 0: args.version })}
+      </p>
+      <p className="text-text-secondary">{localize('com_ui_website_expiry')}</p>
+    </Once>
+  );
 }
 
 /** The composer toggle that opens the review panel. */

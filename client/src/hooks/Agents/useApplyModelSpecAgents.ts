@@ -1,6 +1,7 @@
 import { useCallback } from 'react';
 import {
   Constants,
+  chatToolDefaults,
   resolveSpecArtifacts,
   resolveSpecMcpServers,
   resolveSpecUserToggles,
@@ -40,13 +41,16 @@ export function useApplyModelSpecEffects() {
       prevSpecName?: string | null;
       startupConfig?: TStartupConfig;
     }) => {
-      if (specName == null || !specName) {
+      const specs = startupConfig?.modelSpecs;
+      if (chatToolDefaults(specs, specName)) return;
+      if (!specName) {
         if (!startupConfig?.modelSpecs?.list?.length) {
           return;
         }
         const targetId = (convoId ?? Constants.NEW_CONVO) || Constants.NEW_CONVO;
         const sourceId = (prevConvoId ?? Constants.NEW_CONVO) || Constants.NEW_CONVO;
-        const isContextSwitch = Boolean(prevSpecName) || targetId !== sourceId;
+        const isContextSwitch =
+          (prevSpecName && !chatToolDefaults(specs, prevSpecName)) || targetId !== sourceId;
         if (isContextSwitch) {
           updateEphemeralAgent(targetId, null);
         }
@@ -89,7 +93,7 @@ export function useApplyAgentTemplate() {
       specName?: string | null;
       startupConfig?: TStartupConfig;
     }) => {
-      if (!specName) {
+      if (!specName || chatToolDefaults(startupConfig?.modelSpecs, specName)) {
         applyAgentTemplate(targetId, sourceId, ephemeralAgent);
         return;
       }

@@ -1,6 +1,7 @@
 import { logger } from '@librechat/data-schemas';
 import {
   Constants,
+  chatToolDefaults,
   isAgentsEndpoint,
   isEphemeralAgentId,
   getEphemeralSender,
@@ -73,6 +74,14 @@ export interface LoadAgentParams {
   model_parameters?: AgentModelParameters & { model?: string };
 }
 
+function isHelpRequest(req: LoadAgentParams['req']) {
+  return (
+    req.config?.gardenHelp != null &&
+    req.user?.id != null &&
+    ownHelpConversationId(req.user.id, req.body?.conversationId)
+  );
+}
+
 /**
  * Load an ephemeral agent based on the request parameters.
  */
@@ -86,11 +95,7 @@ export async function loadEphemeralAgent(
   if (spec != null && spec !== '') {
     modelSpec = modelSpecs?.list?.find((s) => s.name === spec) ?? null;
   }
-  const isHelpChat =
-    req.config?.gardenHelp != null &&
-    req.user?.id != null &&
-    ownHelpConversationId(req.user.id, req.body?.conversationId);
-  const requestAgent = isHelpChat ? undefined : req.body?.ephemeralAgent;
+  const requestAgent = isHelpRequest(req) ? undefined : req.body?.ephemeralAgent;
   /** A spec that gives the user no control over its tools makes what it
    *  configures unconditional, so a request toggle against one is dropped. */
   const ephemeralAgent: TEphemeralAgent | undefined = resolveSpecUserToggles(
@@ -239,12 +244,8 @@ export async function loadAgent(
   deps: LoadAgentDeps,
 ): Promise<Agent | null> {
   const { req, spec, agent_id, endpoint, model_parameters } = params;
-  if (
-    req?.config?.gardenHelp &&
-    req.user?.id &&
-    ownHelpConversationId(req.user.id, req.body?.conversationId)
-  ) {
-    const helpSpec = req.config.modelSpecs?.list?.find(
+  if (isHelpRequest(req)) {
+    const helpSpec = req.config?.modelSpecs?.list?.find(
       (item) => item.name === req.config?.gardenHelp?.preset,
     );
     if (!helpSpec?.preset?.endpoint || !helpSpec.preset.model) return null;
@@ -283,6 +284,11 @@ export async function loadPrimaryAgent(
   const agent = takeAuthorizedPrimaryAgent(req, agent_id);
   if (agent && isAgentsEndpoint(endpoint) && !isEphemeralAgentId(agent_id)) {
     return withoutDisabledCopy(agent);
+  }
+  // Seed the ordinary chat request once, before tool admission and queued-turn capture.
+  if (req.body && !req.resumeReplayed && isEphemeralAgentId(agent_id) && !isHelpRequest(req)) {
+    const defaults = chatToolDefaults(req.config?.modelSpecs, params.spec, endpoint);
+    if (defaults) req.body.ephemeralAgent = { ...defaults, ...req.body.ephemeralAgent };
   }
   return loadAgent(params, deps);
 }

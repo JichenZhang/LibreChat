@@ -40,6 +40,29 @@ const useHarness = (conversationId: string) => {
 };
 
 describe('useApplyModelSpecEffects', () => {
+  it('keeps an explicit opt-out switching from discovery to a model shortcut and back', () => {
+    const startupConfig = specsConfig();
+    Object.assign(startupConfig.modelSpecs!, {
+      addedEndpoints: [EModelEndpoint.openAI],
+      chatDefaults: { mcp: ['workspace-mcp'], skills: true, web_search: true },
+    });
+    const choices = { mcp: [], skills: false, web_search: false };
+    const { result } = renderHook(() => useHarness(NEW_CONVO), { wrapper: Wrapper });
+    act(() => result.current.updateEphemeralAgent(NEW_CONVO, choices));
+    for (const specName of ['test-spec', null]) {
+      act(() =>
+        result.current.applyModelSpecEffects({
+          convoId: NEW_CONVO,
+          specName,
+          prevConvoId: NEW_CONVO,
+          prevSpecName: specName ? null : 'test-spec',
+          startupConfig,
+        }),
+      );
+      expect(result.current.ephemeralAgent).toEqual(choices);
+    }
+  });
+
   it('preserves an existing conversation ephemeral agent on an in-place model switch', () => {
     const conversationId = 'convo-123';
     const agent: TEphemeralAgent = { mcp: ['clickhouse'] };

@@ -52,10 +52,11 @@ jest.mock('react-i18next', () => ({
 /* Startup config and the server catalog are external HTTP queries. Their
    contents do not matter to this identity test, and leaving them live lets a
    rejected `/api/config` request report after Jest has torn the test down. */
+let mockStartupConfig: object | undefined;
 jest.mock('~/data-provider', () => ({
   ...jest.requireActual('~/data-provider'),
   useGetEndpointsQuery: () => ({ data: undefined }),
-  useGetStartupConfig: () => ({ data: undefined }),
+  useGetStartupConfig: () => ({ data: mockStartupConfig }),
   useMCPServersQuery: () => ({ data: undefined, isLoading: false }),
   useVerifyAgentToolAuth: () => ({ data: mockToolAuth }),
   useGetFiles: () => ({ data: mockCachedFiles }),
@@ -97,7 +98,11 @@ function renderProvider(initialId = 'convo-badge-row', restoreDraft = false, ini
           if (initiallyOff) set(ephemeralAgentByConvoId(initialId), { file_search: false });
         }}
       >
-        <BadgeRowProvider conversationId={id}>
+        <BadgeRowProvider
+          conversationId={id}
+          endpoint="mirror"
+          specName={marker === 1 ? 'shortcut' : undefined}
+        >
           {/* Re-rendered along with the provider, the way `Bar` is. */}
           <span>{marker}</span>
           <Consumer />
@@ -319,4 +324,35 @@ describe('BadgeRowProvider', () => {
     const { getValue } = renderProvider();
     expect(getValue()).toEqual(expect.objectContaining({ conversationId: 'convo-badge-row' }));
   });
+});
+
+it('keeps ordinary chat choices through model changes and reload, including an empty server list', () => {
+  localStorage.clear();
+  const defaults = { mcp: ['workspace-mcp'], skills: true, web_search: true };
+  mockStartupConfig = {
+    modelSpecs: {
+      chatDefaults: defaults,
+      addedEndpoints: ['mirror'],
+      list: [{ name: 'shortcut', preset: { endpoint: 'mirror' } }],
+    },
+  };
+  try {
+    const view = renderProvider('ordinary');
+    expect(view.getValue()?.skills.ephemeralAgent).toMatchObject(defaults);
+    act(() => view.getValue()?.skills.handleChange({ value: false }));
+    view.retype(1);
+    expect(view.getValue()?.skills.toggleState).toBe(false);
+    view.unmount();
+    localStorage.setItem(LocalStorageKeys.LAST_MCP_ + 'ordinary', '[]');
+    const again = renderProvider('ordinary');
+    expect(again.getValue()?.skills.ephemeralAgent).toMatchObject({
+      skills: false,
+      mcp: [],
+      web_search: true,
+    });
+    again.unmount();
+  } finally {
+    mockStartupConfig = undefined;
+    localStorage.clear();
+  }
 });

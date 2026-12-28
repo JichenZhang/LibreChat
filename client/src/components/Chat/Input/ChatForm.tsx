@@ -937,6 +937,7 @@ const ChatForm = memo(function ChatForm({
           lists reads as unknown and offers to connect instead of toggling. */}
       <BadgeRowProvider
         conversationId={conversationId}
+        endpoint={conversation?.gardenHelp ? undefined : endpoint}
         specName={conversation?.spec}
         isSubmitting={isSubmitting}
         observeToolAuthorization={showTools}

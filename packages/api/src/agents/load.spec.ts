@@ -1,7 +1,8 @@
-import { EModelEndpoint, parseEphemeralAgentId } from 'librechat-data-provider';
+import { Constants, EModelEndpoint, parseEphemeralAgentId } from 'librechat-data-provider';
 import type { LoadAgentDeps } from './load';
 import {
   loadAgent,
+  loadPrimaryAgent,
   loadEphemeralAgent,
   withoutDisabledCopy,
   createMarketplaceAwareAgentLoader,
@@ -181,5 +182,65 @@ describe('disabled Marketplace copies', () => {
     );
     expect(await getAgent({ id: disabled.id })).toBeNull();
     expect(await getAgent({ id: live.id })).toBe(live);
+  });
+});
+
+describe('ordinary chat defaults', () => {
+  const defaults = { mcp: ['workspace-mcp'], web_search: true, skills: true };
+  const off = { mcp: [], web_search: false, skills: false };
+  const tool = 'workspace_execute_mcp_workspace-mcp';
+  async function chat(
+    spec?: string,
+    selection?: Partial<typeof defaults>,
+    endpoint = 'mirror',
+    help = false,
+  ) {
+    const body = {
+      conversationId: help ? helpConversationId('owner') : 'normal',
+      ephemeralAgent: selection,
+    };
+    const config = {
+      gardenHelp: { preset: 'help' },
+      modelSpecs: {
+        chatDefaults: defaults,
+        addedEndpoints: ['mirror', 'agents'],
+        list: [
+          { name: 'work', preset: { endpoint, model: 'known' } },
+          { name: 'help', showInMenu: false, skills: false, preset: { endpoint, model: 'known' } },
+        ],
+      },
+    };
+    const req = { body, config, user: { id: 'owner' } } as unknown as Parameters<
+      typeof loadAgent
+    >[0]['req'];
+    const agent = await loadPrimaryAgent(
+      {
+        req,
+        spec,
+        endpoint,
+        agent_id: String(Constants.EPHEMERAL_AGENT_ID),
+        model_parameters: { model: spec ? 'known' : 'future' } as Parameters<
+          typeof loadAgent
+        >[0]['model_parameters'],
+      },
+      { ...deps, getMCPServerTools: async () => ({ [tool]: {} }) },
+    );
+    return { tools: agent?.tools, selection: body.ephemeralAgent };
+  }
+  it.each([undefined, 'work'])(
+    'offers the same tools with spec %s and preserves opt-outs',
+    async (spec) => {
+      expect(await chat(spec)).toEqual({
+        tools: expect.arrayContaining([tool, 'web_search']),
+        selection: defaults,
+      });
+      expect(await chat(spec, off)).toEqual({ tools: [], selection: off });
+      expect((await chat(spec, { mcp: [] })).tools).toEqual(['web_search']);
+    },
+  );
+  it('keeps Help, hidden specs and other endpoints separate', async () => {
+    expect((await chat('work', undefined, 'mirror', true)).tools).toEqual([]);
+    expect((await chat('help')).tools).toEqual([]);
+    expect((await chat(undefined, undefined, 'other')).tools).toEqual([]);
   });
 });

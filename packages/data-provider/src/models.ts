@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { DeepPartial } from './config';
 import type { LocalizedString, TModelSpecPreset } from './schemas';
 import type { AgentSubagentsConfig } from './types/agents';
 import type { TEphemeralAgent } from './types';
@@ -438,6 +439,14 @@ export function resolveSpecSkillsEnabled(
 export const specsConfigSchema = z.object({
   /** Offer Garden's single-level chat menu without changing the agent form. */
   gardenPicker: z.boolean().optional(),
+  /** Initial selections for interactive model chats on the configured picker endpoints. */
+  chatDefaults: z
+    .object({
+      mcp: z.array(z.string()),
+      skills: z.boolean(),
+      web_search: z.boolean(),
+    })
+    .optional(),
   enforce: z.boolean().default(false),
   prioritize: z.boolean().default(true),
   list: z.array(tModelSpecSchema).default([]),
@@ -445,3 +454,26 @@ export const specsConfigSchema = z.object({
 });
 
 export type TSpecsConfig = z.infer<typeof specsConfigSchema>;
+
+/** A preset with its own tool policy keeps it. Plain model shortcuts and
+ * discovered models share the chat's selections, including explicit opt-outs. */
+export function chatToolDefaults(
+  config?: DeepPartial<TSpecsConfig>,
+  specName?: string | null,
+  endpoint?: string | null,
+) {
+  if (!config?.chatDefaults) return;
+  const spec = specName ? config.list?.find((item) => item.name === specName) : undefined;
+  const provider = endpoint ?? spec?.preset?.endpoint;
+  if (!provider || provider === EModelEndpoint.agents || !config.addedEndpoints?.includes(provider))
+    return;
+  if (
+    specName &&
+    (!spec ||
+      spec.preset?.endpoint !== provider ||
+      SPEC_CAPABILITY_FIELDS.some(([, field]) => spec[field] != null) ||
+      specWithholdsUserToggles(spec))
+  )
+    return;
+  return config.chatDefaults;
+}

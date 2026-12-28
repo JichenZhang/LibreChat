@@ -345,6 +345,55 @@ export function getModelSpec({
   return startupConfig.modelSpecs?.list?.find((spec) => spec.name === specName);
 }
 
+export function storedToolSelections(key: string, modelSpec?: t.TModelSpec) {
+  const agent: t.TEphemeralAgent = {};
+  const toolStorageMap: Array<[keyof t.TEphemeralAgent, string]> = [
+    ['execute_code', LocalStorageKeys.LAST_CODE_TOGGLE_],
+    ['web_search', LocalStorageKeys.LAST_WEB_SEARCH_TOGGLE_],
+    ['file_search', LocalStorageKeys.LAST_FILE_SEARCH_TOGGLE_],
+    ['artifacts', LocalStorageKeys.LAST_ARTIFACTS_TOGGLE_],
+    ['memory', LocalStorageKeys.LAST_MEMORY_TOGGLE_],
+    ['skills', LocalStorageKeys.LAST_SKILLS_TOGGLE_],
+  ];
+
+  for (const [toolKey, storagePrefix] of toolStorageMap) {
+    if (specOverridesUserToggle(modelSpec, toolKey)) {
+      continue;
+    }
+    const raw = getTimestampedValue(`${storagePrefix}${key}`);
+    if (raw === null) {
+      continue;
+    }
+    try {
+      const stored = JSON.parse(raw);
+      /** Skills route back through the spec rule so a stored `true` cannot
+       *  lift a spec's `skills: false`, which every server writer enforces. */
+      agent[toolKey] = (
+        toolKey === 'skills'
+          ? resolveSpecSkillsEnabled(stored as boolean | undefined, modelSpec?.skills)
+          : stored
+      ) as never;
+    } catch {
+      // ignore parse errors
+    }
+  }
+
+  const mcpRaw = specOverridesUserToggle(modelSpec, 'mcp')
+    ? null
+    : localStorage.getItem(`${LocalStorageKeys.LAST_MCP_}${key}`);
+  if (mcpRaw !== null) {
+    try {
+      const parsed = JSON.parse(mcpRaw);
+      if (Array.isArray(parsed) && parsed.every((name) => typeof name === 'string')) {
+        agent.mcp = parsed;
+      }
+    } catch {
+      // ignore parse errors
+    }
+  }
+  return agent;
+}
+
 export function applyModelSpecEphemeralAgent({
   convoId,
   modelSpec,
@@ -379,50 +428,7 @@ export function applyModelSpecEphemeralAgent({
    *  holds nothing over it, and erasing that stored value here is the one
    *  divergence the server could not repair. */
   if (key !== Constants.NEW_CONVO) {
-    const toolStorageMap: Array<[keyof t.TEphemeralAgent, string]> = [
-      ['execute_code', LocalStorageKeys.LAST_CODE_TOGGLE_],
-      ['web_search', LocalStorageKeys.LAST_WEB_SEARCH_TOGGLE_],
-      ['file_search', LocalStorageKeys.LAST_FILE_SEARCH_TOGGLE_],
-      ['artifacts', LocalStorageKeys.LAST_ARTIFACTS_TOGGLE_],
-      ['memory', LocalStorageKeys.LAST_MEMORY_TOGGLE_],
-      ['skills', LocalStorageKeys.LAST_SKILLS_TOGGLE_],
-    ];
-
-    for (const [toolKey, storagePrefix] of toolStorageMap) {
-      if (specOverridesUserToggle(modelSpec, toolKey)) {
-        continue;
-      }
-      const raw = getTimestampedValue(`${storagePrefix}${key}`);
-      if (raw === null) {
-        continue;
-      }
-      try {
-        const stored = JSON.parse(raw);
-        /** Skills route back through the spec rule so a stored `true` cannot
-         *  lift a spec's `skills: false`, which every server writer enforces. */
-        agent[toolKey] = (
-          toolKey === 'skills'
-            ? resolveSpecSkillsEnabled(stored as boolean | undefined, modelSpec.skills)
-            : stored
-        ) as never;
-      } catch {
-        // ignore parse errors
-      }
-    }
-
-    const mcpRaw = specOverridesUserToggle(modelSpec, 'mcp')
-      ? null
-      : localStorage.getItem(`${LocalStorageKeys.LAST_MCP_}${key}`);
-    if (mcpRaw !== null) {
-      try {
-        const parsed = JSON.parse(mcpRaw);
-        if (Array.isArray(parsed)) {
-          agent.mcp = parsed;
-        }
-      } catch {
-        // ignore parse errors
-      }
-    }
+    Object.assign(agent, storedToolSelections(key, modelSpec));
   }
 
   updateEphemeralAgent(key, agent);

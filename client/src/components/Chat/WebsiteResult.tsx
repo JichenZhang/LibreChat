@@ -49,8 +49,14 @@ export default function WebsiteResult({ output }: { output?: string | null }) {
     return <p role="alert">{localize('com_ui_website_unavailable')}</p>;
   }
   if (typeof result?.message !== 'string') return null;
-  const { status, version, summary } = result;
-  const production = website.link(result.productionUrl)?.href;
+  const { status, version, summary, draft } = result;
+  const sample = status === 'sample';
+  const link = sample
+    ? typeof draft === 'string' && draft && website.sample(result.sampleUrl, undefined, draft)
+    : website.link(result.productionUrl);
+  if (sample && !link) {
+    return <p role="alert">{localize('com_ui_website_unavailable')}</p>;
+  }
   return (
     <div className="border-border-light space-y-2 border-y py-3 text-base">
       <div className="flex flex-wrap items-center gap-x-4">
@@ -61,14 +67,12 @@ export default function WebsiteResult({ output }: { output?: string | null }) {
             disabled={view.isLoading}
             onClick={() => view.mutate({ version, tab: window.open('about:blank', '_blank') })}
           >
-            {view.isLoading
-              ? localize('com_ui_loading')
-              : localize('com_ui_website_view', { 0: version })}
+            {localize(view.isLoading ? 'com_ui_loading' : 'com_ui_website_view')}
           </button>
         )}
-        {production && (
-          <a className="underline" href={production} target="_blank" rel="noopener noreferrer">
-            {localize('com_ui_website_compare')}
+        {link && (
+          <a className="underline" href={link.href} target="_blank" rel="noopener noreferrer">
+            {localize(sample ? 'com_ui_website_sample' : 'com_ui_website_compare')}
           </a>
         )}
       </div>

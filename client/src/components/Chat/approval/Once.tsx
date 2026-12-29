@@ -6,6 +6,19 @@ import { useApprovalContext, useResumeSubmit } from '../Messages/Content/Approva
 import useHelpMaterial from '../help/Approval';
 import { useLocalize } from '~/hooks';
 
+// Compact only known Garden selections. Preserve unfamiliar formats and the exact approval text.
+function previewChanges(summary: string) {
+  const changes: string[] = [];
+  for (const line of summary.split('；')) {
+    const item = /^(品牌 Logo|案例|首页轮播) · [0-9a-f]{12} ((?:[^「」]|「[^「」]*」)+)$/.exec(
+      line,
+    );
+    if (!item) return summary;
+    changes.push(item[1] + ' ' + item[2].replace(/(换图) SHA-256 [0-9a-f]{64}$/, '$1'));
+  }
+  return changes.join('\n');
+}
+
 export default function Once({
   conversationId,
   pending,
@@ -44,6 +57,7 @@ export default function Once({
     typeof summary === 'string' &&
     !!summary.trim();
   if (!material && !website) return <p role="alert">{error}</p>;
+  const changes = website && share ? previewChanges(summary) : undefined;
   return (
     <section
       aria-label={title}
@@ -59,12 +73,16 @@ export default function Once({
         {material}
         {website && (
           <>
-            {share && <p>{localize('com_ui_website_public_notice')}</p>}
-            <p className="break-words whitespace-pre-wrap">{summary}</p>
-            <p className="text-text-secondary break-all">
-              {localize('com_ui_website_version', { 0: version })}
+            <p>
+              {localize(share ? 'com_ui_website_public_notice' : 'com_ui_website_publish_notice')}
             </p>
-            <p className="text-text-secondary">{localize('com_ui_website_expiry')}</p>
+            <p className="break-words whitespace-pre-wrap">{changes ?? summary}</p>
+            <details className="text-text-secondary text-sm break-all">
+              <summary className="cursor-pointer">{localize('com_ui_details')}</summary>
+              {changes && changes !== summary && <p className="whitespace-pre-wrap">{summary}</p>}
+              <p>{localize('com_ui_website_version', { 0: version })}</p>
+            </details>
+            <p className="text-text-secondary text-sm">{localize('com_ui_website_expiry')}</p>
           </>
         )}
       </div>
@@ -79,7 +97,7 @@ export default function Once({
           {status === 'submitting' ? localize('com_ui_submitting') : title}
         </Button>
         <Button className="min-h-11" disabled={locked} onClick={() => decide('reject')}>
-          {localize('com_ui_cancel')}
+          {localize(share ? 'com_ui_website_skip' : 'com_ui_cancel')}
         </Button>
       </div>
     </section>

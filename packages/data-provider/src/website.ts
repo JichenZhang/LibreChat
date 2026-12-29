@@ -15,6 +15,17 @@ export function preview(value: unknown, domain?: string): URL | undefined {
   return url;
 }
 
+/** Only staging can return an internal sample. It cannot satisfy a publication review. */
+export function sample(value: unknown, base?: string, draft?: string): URL | undefined {
+  const url = link(value);
+  if (!url || url.port || url.search || url.pathname !== '/') return;
+  const match = /^try-([a-f0-9]{32})\.(.+)$/.exec(url.hostname);
+  if (!match || !/^#(?:item|banner)-[a-zA-Z0-9_-]+$/.test(url.hash)) return;
+  if (base && match[2] !== base.trim().toLowerCase()) return;
+  if (draft !== undefined && match[1] !== draft) return;
+  return url;
+}
+
 export function link(value: unknown): URL | undefined {
   if (typeof value !== 'string') return;
   try {

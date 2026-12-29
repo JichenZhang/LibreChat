@@ -12,6 +12,7 @@ import type { Agents, StoredContentPart } from 'librechat-data-provider';
 import { ChatSettingsContext, defaultChatSettings } from '~/Providers/ChatSettingsContext';
 import ApprovalProvider from '~/components/Chat/Messages/Content/ApprovalContext';
 import { ChatContext } from '~/Providers/ChatContext';
+import messages from '~/locales/en/translation.json';
 import { PendingToolApprovalPanel } from '../Review';
 import Part from '../../Messages/Content/Part';
 
@@ -30,7 +31,11 @@ jest.mock('@librechat/client', () => ({
 jest.mock('~/hooks', () => ({
   useLocalize: () => (key: string, values?: Record<string | number, string | number>) => {
     if (key === 'com_ui_review_actions') return `Review ${values?.[0]} actions`;
-    if (key === 'com_ui_website_version') return `Version ${values?.[0]}`;
+    if (key.startsWith('com_ui_website_') || key === 'com_ui_details') {
+      return jest
+        .requireActual<Record<string, string>>('~/locales/en/translation.json')
+        [key].replace('{{0}}', String(values?.[0]));
+    }
     return key;
   },
 }));
@@ -180,10 +185,10 @@ describe('app composer review panel', () => {
   const revision = { version: 'v4', summary: 'Replace logo' };
 
   test.each([
-    ['garden_website_publish', 'com_ui_website_publish', 'approve'],
+    ['garden_website_publish', messages.com_ui_website_publish, 'approve'],
     ['garden_website_publish', 'com_ui_cancel', 'reject'],
-    ['garden_website_share', 'com_ui_website_share', 'approve'],
-    ['garden_website_share', 'com_ui_cancel', 'reject'],
+    ['garden_website_share', messages.com_ui_website_share, 'approve'],
+    ['garden_website_share', messages.com_ui_website_skip, 'reject'],
   ])('the %s card sends only one %s for the displayed revision', (name, button, decision) => {
     const store = createStore();
     const share = name === 'garden_website_share';
@@ -207,18 +212,18 @@ describe('app composer review panel', () => {
       </>,
     );
     expect(screen.getByText('Replace logo')).toBeVisible();
-    expect(screen.getByText('Version v4')).toBeVisible();
+    expect(screen.getByText(/v4/)).not.toBeVisible();
     expect(screen.getByRole('heading')).toHaveTextContent(
-      share ? 'com_ui_website_share' : 'com_ui_website_publish',
+      share ? messages.com_ui_website_share : messages.com_ui_website_publish,
     );
     if (share) {
-      expect(screen.getByText('com_ui_website_public_notice')).toBeVisible();
-      expect(screen.queryByText('com_ui_website_publish')).toBeNull();
+      expect(screen.getByText(messages.com_ui_website_public_notice)).toBeVisible();
+      expect(screen.queryByText(messages.com_ui_website_publish)).toBeNull();
     } else {
-      expect(screen.queryByText('com_ui_website_public_notice')).toBeNull();
-      expect(screen.queryByText('com_ui_website_share')).toBeNull();
+      expect(screen.getByText(messages.com_ui_website_publish_notice)).toBeVisible();
+      expect(screen.queryByText(messages.com_ui_website_share)).toBeNull();
     }
-    expect(screen.getByText('com_ui_website_expiry')).toBeVisible();
+    expect(screen.getByText(messages.com_ui_website_expiry)).toBeVisible();
     expect(screen.getAllByRole('button')).toHaveLength(2);
     const submit = screen.getByRole('button', { name: button });
     fireEvent.click(submit);
@@ -231,6 +236,19 @@ describe('app composer review panel', () => {
     });
   });
 
+  test('the preview shows every change and lets the editor inspect the exact selection before deciding', () => {
+    const summary =
+      '案例 · 5ca2c8956933 标题「新标题」 说明「换图」 第2位；品牌 Logo · 569eaf2df867 换图 SHA-256 ' +
+      'f'.repeat(64);
+    renderReview(createStore(), singleAction('garden_website_share', { ...revision, summary }));
+    expect(screen.getByText('案例 标题「新标题」 说明「换图」 第2位 品牌 Logo 换图')).toBeVisible();
+    expect(screen.getByText(summary)).not.toBeVisible();
+    fireEvent.click(screen.getByText(messages.com_ui_details));
+    expect(screen.getByText(summary)).toBeVisible();
+    expect(screen.getByText(/v4/)).toBeVisible();
+    expect(mockApprovalMutate).not.toHaveBeenCalled();
+  });
+
   test.each([
     { version: '', summary: 'Replace logo' },
     { version: 'v4', summary: ' ' },
@@ -241,17 +259,17 @@ describe('app composer review panel', () => {
       ...pending,
       conversationId: conversationId ?? pending.conversationId,
     });
-    expect(screen.getByRole('alert')).toHaveTextContent('com_ui_website_unavailable');
+    expect(screen.getByRole('alert')).toHaveTextContent(messages.com_ui_website_unavailable);
     expect(screen.queryByRole('button')).toBeNull();
   });
 
   test('a stale decision cannot be retried or reversed on the old card', () => {
     const pending = singleAction('garden_website_publish', revision);
     renderReview(createStore(), pending);
-    fireEvent.click(screen.getByRole('button', { name: 'com_ui_website_publish' }));
+    fireEvent.click(screen.getByRole('button', { name: messages.com_ui_website_publish }));
     act(() => mockApprovalMutate.mock.calls[0][1].onError({ response: { status: 409 } }));
-    expect(screen.getByRole('alert')).toHaveTextContent('com_ui_website_unavailable');
-    expect(screen.getByRole('button', { name: 'com_ui_website_publish' })).toBeDisabled();
+    expect(screen.getByRole('alert')).toHaveTextContent(messages.com_ui_website_unavailable);
+    expect(screen.getByRole('button', { name: messages.com_ui_website_publish })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'com_ui_cancel' })).toBeDisabled();
     expect(mockApprovalMutate).toHaveBeenCalledTimes(1);
   });

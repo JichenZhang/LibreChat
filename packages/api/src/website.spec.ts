@@ -1,5 +1,6 @@
 import express from 'express';
 import request from 'supertest';
+import { setTimeout as delay } from 'node:timers/promises';
 import { ToolNode } from '@librechat/agents';
 import { AIMessage } from '@langchain/core/messages';
 import {
@@ -24,6 +25,7 @@ import { createGardenWebsite, gardenWebsiteView } from './website';
 import { resolveToolApprovalResume } from './agents/hitl/resume';
 
 const env = {
+  DOMAIN_CLIENT: 'https://staging.garden.example.org',
   GARDEN_WEBSITE_URL: 'https://internal.example.org/',
   GARDEN_WEBSITE_TOKEN: 'service-test',
   WEBSITE_SITE_DOMAIN: 'example.org',
@@ -65,6 +67,10 @@ const preview = { id: callId, name: WEBSITE_PREVIEW, args: { draft: version } };
 const checkout = { id: 'sibling', name: 'garden_website_checkout', args: {} };
 const approve = { tool_call_id: callId, decision: 'approve', scope: 'once' } as const;
 const upstream = jest.fn();
+jest.mock('node:timers/promises', () => ({
+  ...jest.requireActual('node:timers/promises'),
+  setTimeout: jest.fn(async () => undefined),
+}));
 
 beforeEach(() => {
   upstream.mockReset().mockRejectedValue(new Error('unexpected request'));
@@ -140,7 +146,7 @@ describe('ordinary chat website tools', () => {
     const begin = byName.get('garden_website_begin')!;
     const status = byName.get('garden_website_status')!;
     const intent = [{ group: 'brands', service: 3, id: 'logo', position: 4 }];
-    const input = { intent, public: true };
+    const input = { intent };
     const visible = { status: 'ready', message: 'check', version, summary, productionUrl };
     for (const result of [
       await byName.get(checkout.name)!.invoke({}),
@@ -153,6 +159,7 @@ describe('ordinary chat website tools', () => {
       byName.get(WEBSITE_PREPARE)!.invoke({ version, ticket, confirm: true }),
     ).rejects.toThrow();
     await expect(begin.invoke({ ...input, subject: 'adam' })).rejects.toThrow();
+    await expect(begin.invoke({ ...input, public: true })).rejects.toThrow();
     await expect(
       byName.get(WEBSITE_PREVIEW)!.invoke({ draft: version, public: true, ticket }),
     ).rejects.toThrow();
@@ -207,14 +214,19 @@ describe('ordinary chat website tools', () => {
       if (!('resumeValue' in mapped)) throw new Error('Rejected valid approval');
       expect(JSON.stringify(mapped)).not.toContain(ticket);
       upstream.mockImplementation(async (url) =>
-        response({ status: url === api + 'checkout' ? 'checkout' : action, message: 'ok', ticket }),
+        response({
+          status: url === api + 'checkout' ? 'checkout' : action,
+          message: 'ok',
+          ticket,
+          ...(url === api + 'share' && { draft: version }),
+        }),
       );
       const { messages } = await resume(mapped.resumeValue);
       const calls = requests().slice(1);
       expect(calls).toHaveLength(2);
       expect(calls).toContainEqual([api + action, { ticket }]);
       expect(calls).toContainEqual([api + 'checkout', {}]);
-      expect(toolOutput(messages)).toEqual({ status: action, message: 'ok' });
+      expect(toolOutput(messages)).toMatchObject({ status: action, message: 'ok' });
       expect(toolOutput(messages, checkout.id)).toEqual({ status: 'checkout', message: 'ok' });
     },
   );
@@ -276,14 +288,106 @@ describe('ordinary chat website tools', () => {
   it('cannot share and publish with the same decision when both tools run together', async () => {
     const { resume, pending } = await pause(preview, [preview, { ...prepare, id: 'sibling' }]);
     expect(pending.gardenWebsite).toMatchObject({ callId, action: 'share' });
-    upstream.mockResolvedValueOnce(response({ status: 'checking', message: 'ok' }));
+    upstream
+      .mockResolvedValueOnce(response({ status: 'checking', draft: version, message: 'ok' }))
+      .mockResolvedValueOnce(response({ status: 'building', draft: version, message: 'ok' }))
+      .mockResolvedValueOnce(response({ ...ready, draft: version }));
     const { messages } = await resume({ [callId]: { type: 'approve' } });
-    expect(toolOutput(messages).status).toBe('checking');
+    expect(toolOutput(messages).status).toBe('ready');
+    expect(toolOutput(messages)).not.toHaveProperty('previewUrl');
     expect(toolOutput(messages, 'sibling').status).toBe('blocked');
     expect(requests()).toEqual([
       [api + 'preview', { draft: version }],
       [api + 'share', { ticket }],
+      [api + 'status', {}],
+      [api + 'status', {}],
     ]);
+  });
+
+  it('only returns a verified sample for the same draft on this staging host', async () => {
+    const draft = 'f'.repeat(32);
+    const sampleUrl = 'https://try-' + draft + '.garden.example.org/#item-123';
+    const sample = { status: 'sample', draft, sampleUrl, message: 'test only' };
+    const query = async (domain: string, last: object) => {
+      upstream
+        .mockResolvedValueOnce(response({ status: 'uploading', draft, message: 'ok' }))
+        .mockResolvedValueOnce(response({ ...sample, ticket, previewUrl, ...last }));
+      const { tools } = createGardenWebsite(
+        { ...env, DOMAIN_CLIENT: domain },
+        subject,
+        conversationId,
+      )!;
+      return JSON.parse(
+        await tools.find((tool) => tool.name === 'garden_website_status')!.invoke({}),
+      );
+    };
+    expect(await query(env.DOMAIN_CLIENT, {})).toEqual(sample);
+    expect(await query(env.DOMAIN_CLIENT, { draft: version })).toMatchObject({ status: 'blocked' });
+    expect(await query('https://garden.example.org', {})).not.toHaveProperty('sampleUrl');
+    for (const url of [
+      sampleUrl.replace('garden.', 'foreign.'),
+      sampleUrl.replace(draft, 'a'.repeat(32)),
+      previewUrl,
+    ]) {
+      expect(await query(env.DOMAIN_CLIENT, { sampleUrl: url })).not.toHaveProperty('sampleUrl');
+    }
+  });
+
+  it('stops waiting on a failed build without repeating the submission', async () => {
+    const { resume } = await pause(preview);
+    const failure = { status: 'failed', message: 'missing image', draft: version };
+    upstream
+      .mockResolvedValueOnce(response({ status: 'checking', draft: version, message: 'ok' }))
+      .mockResolvedValueOnce(response(failure));
+    const { messages } = await resume({ [callId]: { type: 'approve' } });
+    expect(toolOutput(messages)).toEqual(failure);
+    expect(requests().map(([url]) => url)).toEqual([
+      api + 'preview',
+      api + 'share',
+      api + 'status',
+    ]);
+  });
+
+  it('returns a resumable status on timeout without re-submitting the draft', async () => {
+    const deadline = new AbortController();
+    const timeout = AbortSignal.timeout;
+    const mock = jest
+      .spyOn(AbortSignal, 'timeout')
+      .mockImplementation((ms) => (ms === 120_000 ? deadline.signal : timeout(ms)));
+    try {
+      const { resume } = await pause(preview);
+      upstream.mockResolvedValueOnce(
+        response({ status: 'building', draft: version, message: 'ok' }),
+      );
+      jest.mocked(delay).mockImplementationOnce(async () => {
+        deadline.abort();
+        throw new Error('timeout');
+      });
+      const { messages } = await resume({ [callId]: { type: 'approve' } });
+      expect(toolOutput(messages)).toMatchObject({ status: 'waiting', draft: version });
+      expect(requests()).toEqual([
+        [api + 'preview', preview.args],
+        [api + 'share', { ticket }],
+      ]);
+    } finally {
+      mock.mockRestore();
+    }
+  });
+
+  it('stops polling when the caller cancels', async () => {
+    const abort = new AbortController();
+    jest.mocked(delay).mockImplementationOnce(async () => {
+      abort.abort();
+      throw new Error('cancelled');
+    });
+    upstream.mockResolvedValueOnce(response({ status: 'building', draft: version, message: 'ok' }));
+    const { tools } = createGardenWebsite(env, subject, conversationId)!;
+    await tools
+      .find((tool) => tool.name === 'garden_website_status')!
+      .invoke({}, { signal: abort.signal })
+      .catch(() => undefined);
+    expect(abort.signal.aborted).toBe(true);
+    expect(requests()).toEqual([[api + 'status', {}]]);
   });
 
   it('rejects forged, edited, remembered, cross-call and client-only approvals', async () => {

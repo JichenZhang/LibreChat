@@ -2,11 +2,12 @@ import React from 'react';
 import axios from 'axios';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import messages from '~/locales/en/translation.json';
 import WebsiteResult from '../WebsiteResult';
 
 jest.mock('~/hooks', () => ({
-  useLocalize: () => (key: string, values?: string[]) =>
-    key === 'com_ui_website_view' ? `View ${values?.[0]}` : key,
+  useLocalize: () => (key: string) =>
+    jest.requireActual<Record<string, string>>('~/locales/en/translation.json')[key],
 }));
 jest.mock('@librechat/chat/react', () => ({
   useMessageContext: () => ({ conversationId: 'work' }),
@@ -24,7 +25,7 @@ afterEach(() => {
   global.fetch = originalFetch;
 });
 
-function show(status = 'ready', version = 'v2') {
+function show(status = 'ready', version = 'v2', sample?: { draft?: string; sampleUrl: string }) {
   const page = {
     status: 200,
     headers: new Headers({ 'X-Garden-Version': 'v2' }),
@@ -40,6 +41,7 @@ function show(status = 'ready', version = 'v2') {
   };
   const open = jest.spyOn(window, 'open').mockReturnValue(tab as unknown as Window);
   const output = JSON.stringify({
+    ...sample,
     status,
     version,
     summary: 'Replace logo',
@@ -67,8 +69,8 @@ test('a verified homepage loads before navigation and only then sends the receip
   view.mockResolvedValueOnce(opening).mockResolvedValueOnce(receipt);
   expect(screen.getByRole('status')).toHaveTextContent('Look');
   expect(screen.getByText('Replace logo')).toBeVisible();
-  expect(screen.getByRole('button', { name: 'View v2' })).toBeEnabled();
-  const compare = screen.getByRole('link');
+  expect(screen.getByRole('button', { name: messages.com_ui_website_view })).toBeEnabled();
+  const compare = screen.getByRole('link', { name: messages.com_ui_website_compare });
   expect(compare).toHaveAttribute('href', 'https://example.org/#item-1');
   fireEvent.click(compare);
   expect(view).not.toHaveBeenCalled();
@@ -97,6 +99,30 @@ test('a verified homepage loads before navigation and only then sends the receip
   ]);
   expect(tab.opener).toBeNull();
 });
+
+const draft = 'f'.repeat(32);
+const sampleUrl = 'https://try-' + draft + '.example.org/#item-1';
+
+test('opening an internal draft never records a preview or offers a second link', () => {
+  const { view } = show('sample', 'v2', { draft, sampleUrl });
+  const link = screen.getByRole('link');
+  expect(link).toHaveAccessibleName(messages.com_ui_website_sample);
+  expect(link).toHaveAttribute('href', sampleUrl);
+  expect(screen.queryByRole('button')).toBeNull();
+  fireEvent.click(link);
+  expect(view).not.toHaveBeenCalled();
+  expect(fetchPage).not.toHaveBeenCalled();
+});
+
+test.each([{ sampleUrl }, { sampleUrl, draft: 'a'.repeat(32) }, { sampleUrl: previewUrl, draft }])(
+  'an unverified internal draft has no clickable fallback %j',
+  (sample) => {
+    show('sample', 'v2', sample);
+    expect(screen.queryByRole('link')).toBeNull();
+    expect(screen.queryByRole('button')).toBeNull();
+    expect(screen.getByRole('alert')).toBeVisible();
+  },
+);
 
 test('blocked popups do not record a view', async () => {
   const { open, view } = show();
@@ -151,7 +177,7 @@ test.each(['opening', 'fetch', 'navigation'])('tab failure during %s', async (st
 
 async function expectNoReceipt({ tab, view }: ReturnType<typeof show>) {
   clickPreview();
-  expect(await screen.findByRole('alert')).toHaveTextContent('com_ui_website_view_failed');
+  expect(await screen.findByRole('alert')).toHaveTextContent(messages.com_ui_website_view_failed);
   expect(view).toHaveBeenCalledTimes(1);
   expect(JSON.parse(String(view.mock.calls[0][1]))).toEqual(input);
   expect(screen.getByRole('button')).toBeEnabled();

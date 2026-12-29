@@ -25,11 +25,12 @@ import { createGardenWebsite, gardenWebsiteView } from './website';
 import { resolveToolApprovalResume } from './agents/hitl/resume';
 
 const env = {
-  DOMAIN_CLIENT: 'https://staging.garden.example.org',
+  DOMAIN_CLIENT: 'https://garden.example.org',
   GARDEN_WEBSITE_URL: 'https://internal.example.org/',
   GARDEN_WEBSITE_TOKEN: 'service-test',
   WEBSITE_SITE_DOMAIN: 'example.org',
 };
+const staging = { ...env, DOMAIN_CLIENT: 'https://staging.garden.example.org' };
 const conversationId = 'c0fa0f25-b179-47d6-8ca1-031cb5da8ab1';
 const subject = 'casdoor-lily';
 const version = 'v2';
@@ -120,7 +121,7 @@ async function pause(
     const rebuilt = graph(saver, createGardenWebsite(env, subject, conversationId, saved)!);
     return rebuilt.invoke(new Command({ resume: decisions }), config);
   }
-  return { resume, pending, payload, raw, ctx, expiresAt };
+  return { resume, pending, payload, raw, ctx, expiresAt, saver };
 }
 
 describe('ordinary chat website tools', () => {
@@ -129,6 +130,8 @@ describe('ordinary chat website tools', () => {
       {},
       { ...env, GARDEN_WEBSITE_TOKEN: '' },
       { ...env, GARDEN_WEBSITE_URL: 'file:///tmp' },
+      { ...env, DOMAIN_CLIENT: undefined },
+      { ...env, DOMAIN_CLIENT: 'http://staging.garden.example.org' },
     ]) {
       expect(createGardenWebsite(settings, subject, conversationId)).toBeUndefined();
     }
@@ -136,13 +139,12 @@ describe('ordinary chat website tools', () => {
     expect(createGardenWebsite(env, subject, 'new')).toBeUndefined();
   });
 
-  it('offers only five tools, binds headers to the session and strips private fields', async () => {
+  it('binds headers to the session and strips private fields', async () => {
     upstream.mockImplementation(async () =>
       response({ ...ready, ticket, attempt, secret: 'private' }),
     );
     const { tools } = createGardenWebsite(env, subject, conversationId)!;
     const byName = new Map(tools.map((tool) => [tool.name, tool]));
-    expect(tools).toHaveLength(5);
     const begin = byName.get('garden_website_begin')!;
     const status = byName.get('garden_website_status')!;
     const intent = [{ group: 'brands', service: 3, id: 'logo', position: 4 }];
@@ -304,7 +306,65 @@ describe('ordinary chat website tools', () => {
     ]);
   });
 
-  it('only returns a verified sample for the same draft on this staging host', async () => {
+  it.each([preview, prepare])('staging cannot resume an old $name card', async (card) => {
+    const { pending, saver } = await pause(card);
+    const runtime = createGardenWebsite(staging, subject, conversationId, pending.gardenWebsite)!;
+    expect(runtime.tools.map((tool) => tool.name).sort()).toEqual([
+      'garden_website_begin',
+      'garden_website_checkout',
+      'garden_website_sample',
+      'garden_website_status',
+    ]);
+    await graph(saver, runtime).invoke(
+      new Command({ resume: { [callId]: { type: 'approve' } } }),
+      config,
+    );
+    expect(upstream).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [staging, 'try-'],
+    [env, 'draft-'],
+  ] as const)(
+    'automatically builds a bound internal sample on $DOMAIN_CLIENT without a card',
+    async (settings, prefix) => {
+      const draft = 'a'.repeat(32);
+      const sampleUrl = 'https://' + prefix + draft + '.garden.example.org/#banner-cover';
+      const sample = { status: 'sample', message: 'internal only', draft, sampleUrl };
+      upstream
+        .mockResolvedValueOnce(response({ status: 'checking', draft, message: 'checking' }))
+        .mockResolvedValueOnce(response({ status: 'building', draft, message: 'building' }))
+        .mockResolvedValueOnce(response({ ...sample, previewUrl, productionUrl, ticket, attempt }));
+      const runtime = createGardenWebsite(settings, subject, conversationId)!;
+      const tool = { id: callId, name: 'garden_website_sample', args: { draft } };
+      const message = new AIMessage({ content: '', tool_calls: [tool] });
+      const { messages } = await graph(new MemorySaver(), runtime).invoke(
+        { messages: [message] },
+        config,
+      );
+      expect(toolOutput(messages)).toEqual(sample);
+      expect(runtime.pending).toBeUndefined();
+      expect(requests()).toEqual([
+        [api + 'sample', { draft }],
+        [api + 'status', {}],
+        [api + 'status', {}],
+      ]);
+    },
+  );
+
+  it('binds the internal build to the requested draft, even before the first status poll', async () => {
+    const draft = 'f'.repeat(32);
+    const { tools } = createGardenWebsite(staging, subject, conversationId)!;
+    const sample = tools.find((tool) => tool.name === 'garden_website_sample')!;
+    await expect(sample.invoke({ draft, ticket })).rejects.toThrow();
+    upstream.mockResolvedValueOnce(
+      response({ status: 'checking', draft: 'e'.repeat(32), message: 'wrong draft' }),
+    );
+    expect(JSON.parse(await sample.invoke({ draft })).status).toBe('blocked');
+    expect(requests()).toEqual([[api + 'sample', { draft }]]);
+  });
+
+  it('only returns a verified sample for the same draft and environment', async () => {
     const draft = 'f'.repeat(32);
     const sampleUrl = 'https://try-' + draft + '.garden.example.org/#item-123';
     const sample = { status: 'sample', draft, sampleUrl, message: 'test only' };
@@ -321,15 +381,20 @@ describe('ordinary chat website tools', () => {
         await tools.find((tool) => tool.name === 'garden_website_status')!.invoke({}),
       );
     };
-    expect(await query(env.DOMAIN_CLIENT, {})).toEqual(sample);
-    expect(await query(env.DOMAIN_CLIENT, { draft: version })).toMatchObject({ status: 'blocked' });
-    expect(await query('https://garden.example.org', {})).not.toHaveProperty('sampleUrl');
+    expect(await query(staging.DOMAIN_CLIENT, {})).toEqual(sample);
+    expect(await query(staging.DOMAIN_CLIENT, { draft: version })).toMatchObject({
+      status: 'blocked',
+    });
+    expect(await query(env.DOMAIN_CLIENT, {})).not.toHaveProperty('sampleUrl');
     for (const url of [
+      sampleUrl.replace('try-', 'draft-'),
       sampleUrl.replace('garden.', 'foreign.'),
       sampleUrl.replace(draft, 'a'.repeat(32)),
       previewUrl,
     ]) {
-      expect(await query(env.DOMAIN_CLIENT, { sampleUrl: url })).not.toHaveProperty('sampleUrl');
+      expect(await query(staging.DOMAIN_CLIENT, { sampleUrl: url })).not.toHaveProperty(
+        'sampleUrl',
+      );
     }
   });
 
@@ -487,6 +552,19 @@ describe('view a verified preview from its original conversation', () => {
   function post(body: object) {
     return request(app).post(url).set('Sec-Fetch-Site', 'same-origin').send(body);
   }
+
+  it('does not open public previews or record their receipts from staging', async () => {
+    const test = express();
+    test.use(express.json(), (req, _res, next) => {
+      Object.assign(req, { user: { id: 'user-id', openidId: subject } });
+      next();
+    });
+    test.post(url, gardenWebsiteView({ ownsHelpWork }, staging));
+    for (const body of [input, receipt]) {
+      await request(test).post(url).set('Sec-Fetch-Site', 'same-origin').send(body).expect(404);
+    }
+    expect(upstream).not.toHaveBeenCalled();
+  });
 
   it('rejects GET, foreign origin, injected destination and wrong owner on both steps', async () => {
     await request(app).get(url).expect(404);

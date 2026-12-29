@@ -103,16 +103,19 @@ test('a verified homepage loads before navigation and only then sends the receip
 const draft = 'f'.repeat(32);
 const sampleUrl = 'https://try-' + draft + '.example.org/#item-1';
 
-test('opening an internal draft never records a preview or offers a second link', () => {
-  const { view } = show('sample', 'v2', { draft, sampleUrl });
-  const link = screen.getByRole('link');
-  expect(link).toHaveAccessibleName(messages.com_ui_website_sample);
-  expect(link).toHaveAttribute('href', sampleUrl);
-  expect(screen.queryByRole('button')).toBeNull();
-  fireEvent.click(link);
-  expect(view).not.toHaveBeenCalled();
-  expect(fetchPage).not.toHaveBeenCalled();
-});
+test.each([sampleUrl, sampleUrl.replace('try-', 'draft-')])(
+  'opening %s never records a public preview or offers a second link',
+  (sampleUrl) => {
+    const { view } = show('sample', 'v2', { draft, sampleUrl });
+    const link = screen.getByRole('link');
+    expect(link).toHaveAccessibleName(messages.com_ui_website_sample);
+    expect(link).toHaveAttribute('href', sampleUrl);
+    expect(screen.queryByRole('button')).toBeNull();
+    fireEvent.click(link);
+    expect(view).not.toHaveBeenCalled();
+    expect(fetchPage).not.toHaveBeenCalled();
+  },
+);
 
 test.each([{ sampleUrl }, { sampleUrl, draft: 'a'.repeat(32) }, { sampleUrl: previewUrl, draft }])(
   'an unverified internal draft has no clickable fallback %j',

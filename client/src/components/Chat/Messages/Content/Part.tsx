@@ -39,6 +39,7 @@ export const renderers: PartRenderers = extendPartRenderers({
   tools: {
     help_submit_feedback: ({ toolCall }) => <HelpReceipt output={toolCall.output ?? undefined} />,
     [WEBSITE_PREVIEW]: ({ toolCall }) => <WebsiteResult output={toolCall.output} />,
+    garden_website_sample: ({ toolCall }) => <WebsiteResult output={toolCall.output} />,
     garden_website_status: ({ toolCall }) => <WebsiteResult output={toolCall.output} />,
     [WEBSITE_PREPARE]: ({ toolCall }) => <WebsiteResult output={toolCall.output} />,
   },
